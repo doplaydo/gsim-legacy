@@ -465,6 +465,22 @@ The implicit guided-port monitors use the same selection as the source.
 port. Components with both x-normal and y-normal ports, such as a 90-degree
 bend, require `te_axis="z"`. Vertical fiber monitors do not use this selector.
 
+The 2D eigenmode window of each guided port is the port box expanded on both
+transverse sides by `window_padding_wavelengths` wavelengths (solver default
+1.5). Raise it for weakly confined modes whose evanescent tail the default
+window cuts off. The solver clamps the padding to between 8 and 64 cells per
+side and to the non-PML interior, so values that need more than 64 cells have no
+further effect. A larger window increases the estimated monitor memory. The
+setting is allowed with every `kind`; to change only the padding, keep the
+fundamental mode explicitly:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "fundamental", "window_padding_wavelengths": 3.0},
+)
+```
+
 Replace `sim.source` to use another physical source:
 
 ```python

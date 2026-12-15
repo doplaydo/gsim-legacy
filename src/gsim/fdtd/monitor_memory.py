@@ -124,10 +124,19 @@ def estimate_monitor_memory(
                 reference=monitor.fiber_mode is not None,
             )
         )
+    # The mode selection applies to every guided port; the solver default is 1.5.
+    mode = config.excitation.mode
+    padding_wavelengths = (
+        mode.window_padding_wavelengths
+        if mode is not None and mode.window_padding_wavelengths is not None
+        else 1.5
+    )
     for name, port in config.geometry.ports.items():
         bounds = port_bounds_nm[name]
         axis = next(index for index, normal in enumerate(port.normal) if normal)
-        padding = min(64, max(8, math.ceil(1.5 * max(sweep) / cell_size)))
+        padding = min(
+            64, max(8, math.ceil(padding_wavelengths * max(sweep) / cell_size))
+        )
         pixels = 1
         for index in range(3):
             if index == axis:

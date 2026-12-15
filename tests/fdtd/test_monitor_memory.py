@@ -9,7 +9,7 @@ from gsim.fdtd.metadata import _cell_counts
 from gsim.fdtd.monitor_memory import estimate_monitor_memory
 
 
-def _config(*, monitors=(), count=3, cell=100, guided=False, cw=False):
+def _config(*, monitors=(), count=3, cell=100, guided=False, cw=False, mode=None):
     source = {
         "type": "eigenmode" if guided else "dipole",
         "center_wavelength": 1500,
@@ -17,6 +17,8 @@ def _config(*, monitors=(), count=3, cell=100, guided=False, cw=False):
         "num_wavelengths": 1 if cw else count,
         "waveform": "continuous_wave" if cw else "pulse",
     }
+    if mode is not None:
+        source["mode"] = mode
     source.update(
         {"default_port": "o1"}
         if guided
@@ -123,6 +125,39 @@ def test_guided_ports_are_counted_without_explicit_monitors(count):
     assert entry["reference_profile_bytes"] == entry["pixels_upper_bound"] * count * 65
     assert entry["retained_port_mode_bytes"] > 0
     assert entry["accumulator_bytes"] == entry["pixels_upper_bound"] * count * 192
+
+
+def _guided_pixels(padding_wavelengths):
+    mode = (
+        None
+        if padding_wavelengths is None
+        else {"kind": "fundamental", "window_padding_wavelengths": padding_wavelengths}
+    )
+    config = _config(guided=True, cell=50, mode=mode)
+    bounds = {"o1": {"min": (0, -200, 0), "max": (0, 200, 200)}}
+    return _estimate(config, bounds)["monitors"][0]["pixels_upper_bound"]
+
+
+def _expected_guided_pixels(padding):
+    # The 400 nm by 200 nm port box spans 9 by 5 cells. The window adds the
+    # padding on both sides and is capped by the 80-cell non-PML domain in z.
+    return (9 + 2 * padding) * min(80, 5 + 2 * padding)
+
+
+def test_guided_port_window_padding_follows_the_mode_selection():
+    # The longest wavelength is 1550 nm and the cell is 50 nm.
+    default = _guided_pixels(None)
+    assert default == _expected_guided_pixels(47)  # ceil(1.5 * 1550 / 50)
+    assert _guided_pixels(1.5) == default
+    assert _guided_pixels(1.0) == _expected_guided_pixels(31)
+    assert _guided_pixels(2.0) == _expected_guided_pixels(62)
+    assert _guided_pixels(1.0) < default < _guided_pixels(2.0)
+
+
+def test_guided_port_window_padding_is_clamped_to_8_and_64_cells():
+    assert _guided_pixels(0.01) == _expected_guided_pixels(8)
+    assert _guided_pixels(3.0) == _expected_guided_pixels(64)
+    assert _guided_pixels(30.0) == _expected_guided_pixels(64)
 
 
 def test_monitor_budgets_add_and_do_not_change_grid_counts():
