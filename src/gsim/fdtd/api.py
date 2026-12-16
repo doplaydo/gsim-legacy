@@ -161,6 +161,12 @@ class Source(_FiniteModel):
     wavelength_span_um: float = Field(default=0.1, ge=0)
     num_wavelengths: int = Field(default=101, ge=1)
     amplitude: float = 1.0
+    port_modes: dict[str, ModeSelection] = Field(default_factory=dict)
+    """Guided port name -> the mode that port reads (any source type).
+
+    Without an entry a port reads the source's mode, or the fundamental mode
+    when the source selects none (a Gaussian beam, a vertical port, a dipole).
+    """
 
     @model_validator(mode="after")
     def validate_spectrum(self) -> Self:
@@ -182,7 +188,23 @@ class Source(_FiniteModel):
 
 
 class PortSource(Source):
-    """Excite an explicitly selected PDK port."""
+    """Excite an explicitly selected PDK port.
+
+    ``mode`` selects the guided mode injected at ``port``, and every guided
+    port reads that mode unless ``port_modes`` names it. ``port_modes`` maps a
+    guided port name to the mode that port reads, for mode conversion: inject
+    TE at ``o1`` and read TM at ``o2`` with::
+
+        sim.source(
+            port="o1",
+            mode={"kind": "te_like", "te_axis": "y"},
+            port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
+        )
+
+    A ``te_axis`` given for a port must be transverse to that port. Results
+    keep the ``S(receive, source)`` names, so ``S(o2,o1)`` here is the TE to TM
+    entry; the key does not record the modes.
+    """
 
     type: Literal["port"] = "port"
     port: str | None = Field(default=None, min_length=1)
