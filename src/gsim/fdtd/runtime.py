@@ -36,6 +36,7 @@ from gsim.fdtd.monitor_bounds import monitor_region_nm
 if TYPE_CHECKING:
     from gsim.common.pdk import ResolvedPassivePcell
     from gsim.fdtd.api import Domain, Materials, Monitors, Solver, SourceType
+    from gsim.fdtd.mode_selection import ModeSelection
 
 
 def _scale_vector(vector: Vector3, factor: float) -> Vector3:
@@ -204,6 +205,28 @@ class RuntimeConfigMixin:
             round(vector[1], 12),
             round(vector[2], 12),
         )
+
+    def _output_port_modes(self) -> dict[str, ModeSelection]:
+        """Validate and return the per-port receiver modes of any source.
+
+        A port source that is guided, a vertical port (Gaussian beam), a Gaussian
+        beam or a dipole can all be read in a chosen mode at a guided output port.
+        """
+        port_modes = getattr(self.source, "port_modes", None)
+        if not port_modes:
+            return {}
+        for name in port_modes:
+            port = self.resolved.ports.get(name)
+            if port is None:
+                raise FDTDConfigError(
+                    f"port_modes port {name!r} is not present on the component."
+                )
+            if port.is_vertical:
+                raise FDTDConfigError(
+                    f"port_modes port {name!r} is vertical; "
+                    "an output mode requires a guided PDK port."
+                )
+        return dict(port_modes)
 
     def _vertical_port_configs(
         self, material_snapshots: Mapping[str, MaterialSnapshot]
@@ -442,6 +465,7 @@ class RuntimeConfigMixin:
     ) -> FDTDConfig:
         """Build and cross-validate the runtime configuration."""
         excitation, monitors = self._runtime_excitation(material_snapshots)
+        port_modes = self._output_port_modes()
         try:
             return build_fdtd_config(
                 manifest,
@@ -459,6 +483,7 @@ class RuntimeConfigMixin:
                 excitation=excitation,
                 monitors=monitors,
                 dispersion=self.materials.dispersion,
+                port_modes=port_modes,
             )
         except ValidationError as error:
             raise FDTDConfigError(

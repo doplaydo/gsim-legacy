@@ -460,10 +460,62 @@ The selector is also available as `fdtd.ModeSelection`. `te_like` and `tm_like`
 select the first candidate with the requested polarization; those selectors
 require a transverse `te_axis` and can set `num_candidate_modes` and
 `min_polarization_fraction`. With no selector, the fundamental mode is used.
-The implicit guided-port monitors use the same selection as the source.
+Unless `port_modes` says otherwise (next section), the implicit guided-port
+monitors use the same selection as the source.
 `te_axis` is a global coordinate axis and must be transverse to every guided
 port. Components with both x-normal and y-normal ports, such as a 90-degree
 bend, require `te_axis="z"`. Vertical fiber monitors do not use this selector.
+
+### Reading a different mode at an output port
+
+To measure mode conversion, inject one mode at the source port and read another
+at an output port. `port_modes`, on every source type, maps a guided port name
+to the mode that port reads. This injects TE at `o1` and reads TM at `o2`:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "te_like", "te_axis": "y"},
+    port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
+)
+```
+
+With a Gaussian beam at a vertical port (a fiber), or any other source that
+selects no guided mode, the output ports read the fundamental mode unless
+`port_modes` names them. This launches from the fiber at `o2` and reads TM at
+the waveguide port `o1`:
+
+```python
+sim.source(port="o2", port_modes={"o1": {"kind": "tm_like", "te_axis": "y"}})
+```
+
+`te_axis` is the direction of the TE-like mode's electric field. For a strip
+waveguide in the chip plane, TE has its field across the guide in the plane:
+`"y"` for ports facing x, `"x"` for ports facing y. `te_axis="z"` names the
+mode with a vertical field, which is the TM-like one of a strip waveguide.
+
+`write()` stores the selection as `geometry.ports.<name>.mode` in `config.json`.
+Ports not listed keep reading the source's mode, and a configuration without
+`port_modes` is written exactly as before. Each entry is a complete
+`ModeSelection`, so a `te_like` or `tm_like` entry always gives its own
+`te_axis`. That axis only has to be transverse to the port it is set for,
+unlike the source's `te_axis`, which must be transverse to every guided port.
+
+`write()` and `run()` raise `FDTDConfigError` when a listed port is not on the
+component or is a vertical port, and when a
+`te_axis` lies along the port's normal.
+
+The solver starts a port's selection from the source's and replaces the fields
+the port entry sets, so a field the entry leaves unset, such as
+`num_candidate_modes`, is inherited from the source selection.
+
+Result keys stay `S(receive,source)` and do not record modes: with the example
+above, `result.s_parameters["S(o2,o1)"]` is the TE to TM transmission, and
+`S(o1,o1)` is still read in the source's TE mode. Keep that in mind when
+assembling several runs with `fdtd.s_matrix`, which has one entry per port pair
+and cannot tell the mode settings of the runs apart.
+
+### Other source types
 
 Replace `sim.source` to use another physical source:
 
