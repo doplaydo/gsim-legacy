@@ -214,7 +214,7 @@ def plot_wirebonds_3d(
     interactive: bool | None = None,
     mode: RenderMode = "auto",
     bend_resolution: int = 6,
-    circle_segments: int = 12,
+    circle_segments: int = 24,
     layout_opacity: float = 0.55,
 ) -> None:
     """Render wirebonds in non-mesh 3D with PyVista.
@@ -302,7 +302,7 @@ def export_wirebonds_3d(
     show_layout: bool = True,
     show_dielectrics: bool = False,
     bend_resolution: int = 6,
-    circle_segments: int = 12,
+    circle_segments: int = 24,
 ) -> Path:
     """Export wirebond preview geometry to a non-mesh 3D file.
 

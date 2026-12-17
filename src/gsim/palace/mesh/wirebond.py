@@ -272,12 +272,32 @@ def _simplify_waypoints(points: np.ndarray) -> np.ndarray:
     return current
 
 
+def _layer_at_z(stack: LayerStack, z: float) -> str | None:
+    """Name of the top conductor or via layer covering height ``z``, if any."""
+    tol = 1e-6
+    hits = [
+        (layer.zmax, name)
+        for name, layer in stack.layers.items()
+        if layer.zmin - tol <= z <= layer.zmax + tol
+    ]
+    if not hits:
+        return None
+    connecting = [
+        (zmax, name)
+        for zmax, name in hits
+        if stack.layers[name].layer_type in ("conductor", "via")
+    ]
+    return max(connecting or hits)[1]
+
+
 def _resolve_anchor(
     anchor: WirebondAnchor, stack: LayerStack, label: str
 ) -> tuple[float, str | None, float | None]:
     """Resolve anchor height and stack layer name.
 
-    Returns ``(z, layer_name, layer_thickness)``.
+    Returns ``(z, layer_name, layer_thickness)``. An explicit ``z`` without a
+    layer is matched to the stack layer that covers it, so net extraction and
+    terminal assignment see the same layer the anchor lands on.
     """
     layer_name = anchor.layer
     layer_obj = None
@@ -309,7 +329,13 @@ def _resolve_anchor(
 
     if anchor.z is None:
         raise ValueError(f"Wirebond {label} needs a z coordinate or a layer.")
-    return float(anchor.z), None, None
+    z = float(anchor.z)
+    layer_name = _layer_at_z(stack, z)
+    thickness = None
+    if layer_name is not None:
+        layer_obj = stack.layers[layer_name]
+        thickness = float(layer_obj.zmax - layer_obj.zmin)
+    return z, layer_name, thickness
 
 
 def _lookup_conductivity(material: str, stack: LayerStack) -> float | None:
@@ -346,14 +372,21 @@ def skin_depth_um(frequency_hz: float, conductivity: float) -> float:
     return math.sqrt(1.0 / (math.pi * frequency_hz * _MU0 * conductivity)) * 1e6
 
 
-def _resolve_section(
-    config: WirebondConfig,
-) -> tuple[float, float, float, int | None, float | None, float | None, float]:
-    """Resolve cross-section radii and bend extents.
+@dataclass(frozen=True)
+class _SectionSpec:
+    """Resolved cross-section dimensions for sweep and preview."""
 
-    Returns ``(section_radius, nominal_radius, bend_extent, n_facets,
-    ribbon_width, ribbon_thickness, feature_size)``.
-    """
+    radius: float
+    nominal_radius: float
+    bend_extent: float
+    n_facets: int | None
+    ribbon_width: float | None
+    ribbon_thickness: float | None
+    feature_size: float
+
+
+def _resolve_section(config: WirebondConfig) -> _SectionSpec:
+    """Resolve cross-section radii and bend extents."""
     if config.cross_section == "ribbon":
         if config.ribbon_width is None or config.ribbon_thickness is None:
             raise ValueError(
@@ -362,11 +395,13 @@ def _resolve_section(
         width = float(config.ribbon_width)
         thickness = float(config.ribbon_thickness)
         radius = 0.5 * thickness
-        return radius, radius, radius, None, width, thickness, width
+        return _SectionSpec(radius, radius, radius, None, width, thickness, width)
 
     nominal = 0.5 * float(config.diameter)
     if config.cross_section == "circle":
-        return nominal, nominal, nominal, None, None, None, float(config.diameter)
+        return _SectionSpec(
+            nominal, nominal, nominal, None, None, None, float(config.diameter)
+        )
 
     n_facets = (
         config.n_facets
@@ -381,7 +416,9 @@ def _resolve_section(
         radius = nominal / ((n_facets / math.pi) * math.sin(math.pi / n_facets))
     else:
         radius = nominal
-    return radius, nominal, radius, n_facets, None, None, float(config.diameter)
+    return _SectionSpec(
+        radius, nominal, radius, n_facets, None, None, float(config.diameter)
+    )
 
 
 def _plan_fillet_radius(
@@ -484,15 +521,9 @@ def resolve_wirebond(
     u_hat = np.array([dxy[0] / span, dxy[1] / span, 0.0])
     elevation_step = float(start[2] - end[2])
 
-    (
-        section_radius,
-        nominal_radius,
-        bend_extent,
-        n_facets,
-        ribbon_width,
-        ribbon_thickness,
-        feature_size,
-    ) = _resolve_section(config)
+    section = _resolve_section(config)
+    nominal_radius = section.nominal_radius
+    bend_extent = section.bend_extent
 
     stub = (
         config.stub_length
@@ -525,13 +556,16 @@ def resolve_wirebond(
     points_3d = [start + s * u_hat + z * z_hat for s, z in waypoints]
     embed = float(config.embed_depth)
     if embed > 0:
-        if (
-            abs(points_3d[0][0] - points_3d[1][0]) > 1e-9
-            or abs(points_3d[0][1] - points_3d[1][1]) > 1e-9
+        if not (
+            abs(points_3d[0][0] - points_3d[1][0]) <= 1e-9
+            and abs(points_3d[0][1] - points_3d[1][1]) <= 1e-9
+            and abs(points_3d[-1][0] - points_3d[-2][0]) <= 1e-9
+            and abs(points_3d[-1][1] - points_3d[-2][1]) <= 1e-9
         ):
             raise ValueError(
-                "embed_depth needs a vertical start segment; use a standard "
-                "wirebond profile or a custom profile that starts vertically."
+                "embed_depth needs a vertical landing segment at both anchors; "
+                "use a standard wirebond profile or a custom profile whose "
+                "first and last segments are vertical."
             )
         points_3d[0] = points_3d[0] - embed * z_hat
         points_3d[-1] = points_3d[-1] - embed * z_hat
@@ -568,6 +602,8 @@ def resolve_wirebond(
     if requested_model == "auto":
         if simulation_type == "electrostatic":
             model = "surface_impedance" if conductivity is not None else "pec"
+        elif simulation_type == "magnetostatic":
+            model = "pec"
         else:
             frequency_hz: float | None = None
             if simulation_type == "driven" and driven_config is not None:
@@ -599,6 +635,11 @@ def resolve_wirebond(
             f"Wirebond {config.name!r}: electrostatic simulations use conductor "
             "surface boundaries; conductor_model='solve_inside' is not supported."
         )
+    if simulation_type == "magnetostatic" and model != "pec":
+        raise ValueError(
+            f"Wirebond {config.name!r}: magnetostatic simulations treat "
+            "conductors as perfect conductors; use conductor_model='pec' or 'auto'."
+        )
     if model in ("surface_impedance", "solve_inside") and conductivity is None:
         raise ValueError(
             f"Wirebond {config.name!r}: material {config.material!r} has no "
@@ -619,12 +660,12 @@ def resolve_wirebond(
         material=config.material,
         conductivity=conductivity,
         conductor_model=model,
-        n_facets=n_facets,
-        cross_section_radius=section_radius,
-        ribbon_width=ribbon_width,
-        ribbon_thickness=ribbon_thickness,
+        n_facets=section.n_facets,
+        cross_section_radius=section.radius,
+        ribbon_width=section.ribbon_width,
+        ribbon_thickness=section.ribbon_thickness,
         bend_extent=bend_extent,
-        feature_size=feature_size,
+        feature_size=section.feature_size,
         embed_depth=embed,
     )
 
@@ -655,13 +696,34 @@ def resolve_wirebonds(
     return resolved
 
 
-def wirebond_points_3d(resolved: ResolvedWirebond) -> np.ndarray:
-    """Return the 3D centerline waypoints of a resolved wirebond."""
-    start = resolved.start
-    end = resolved.end
+def _loop_basis(start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unit span vector and loop-plane normal of the anchors."""
     dxy = end[:2] - start[:2]
     span = float(np.hypot(dxy[0], dxy[1]))
     u_hat = np.array([dxy[0] / span, dxy[1] / span, 0.0])
+    v_hat = np.array([-u_hat[1], u_hat[0], 0.0])
+    return u_hat, v_hat
+
+
+def _section_frame(
+    tangent: np.ndarray, v_hat: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Orthonormal cross-section axes for a tangent in the loop plane.
+
+    ``v_hat`` is the loop normal, so it is perpendicular to every tangent the
+    waypoints produce, including a horizontal custom first segment.
+    """
+    e1 = np.cross(v_hat, tangent)
+    norm = float(np.linalg.norm(e1))
+    if norm <= 1e-12:
+        raise ValueError("Wirebond tangent is parallel to the loop normal.")
+    return e1 / norm, v_hat
+
+
+def wirebond_points_3d(resolved: ResolvedWirebond) -> np.ndarray:
+    """Return the 3D centerline waypoints of a resolved wirebond."""
+    start = resolved.start
+    u_hat, _ = _loop_basis(resolved.start, resolved.end)
     z_hat = np.array([0.0, 0.0, 1.0])
     points = np.asarray(
         [start + s * u_hat + z * z_hat for s, z in resolved.waypoints_2d],
@@ -675,14 +737,16 @@ def wirebond_points_3d(resolved: ResolvedWirebond) -> np.ndarray:
 
 def wirebond_net_links(
     resolved: Sequence[ResolvedWirebond],
-) -> list[tuple[float, float, float, float, str | None, str | None]]:
-    """Endpoint connections used to merge electrical nets."""
+) -> list[tuple[float, float, float, float, float, float, str | None, str | None]]:
+    """Endpoint connections ``(x1, y1, z1, x2, y2, z2, layer1, layer2)`` for nets."""
     return [
         (
             float(wirebond.start[0]),
             float(wirebond.start[1]),
+            float(wirebond.start[2]),
             float(wirebond.end[0]),
             float(wirebond.end[1]),
+            float(wirebond.end[2]),
             wirebond.start_layer,
             wirebond.end_layer,
         )
@@ -696,14 +760,55 @@ def wirebond_bounds(resolved: ResolvedWirebond) -> tuple[float, ...]:
     half_width = (resolved.ribbon_width or 0.0) / 2.0
     half_thickness = (resolved.ribbon_thickness or 0.0) / 2.0
     xy_extent = max(resolved.cross_section_radius, half_width, half_thickness)
-    z_extent = max(resolved.cross_section_radius, half_thickness)
+    half_in_plane = (
+        half_thickness
+        if resolved.ribbon_width is not None
+        else resolved.cross_section_radius
+    )
+    # A cross-section is perpendicular to the tangent, so its vertical extent
+    # at a point scales with the horizontal component of the tangent.
+    extents = np.zeros(len(points))
+    for i in range(len(points) - 1):
+        delta = points[i + 1] - points[i]
+        length = float(np.linalg.norm(delta))
+        if length <= 1e-12:
+            continue
+        vertical = half_in_plane * float(np.hypot(delta[0], delta[1])) / length
+        extents[i] = max(extents[i], vertical)
+        extents[i + 1] = max(extents[i + 1], vertical)
     xmin = float(points[:, 0].min() - xy_extent)
     ymin = float(points[:, 1].min() - xy_extent)
     xmax = float(points[:, 0].max() + xy_extent)
     ymax = float(points[:, 1].max() + xy_extent)
-    zmin = float(min(resolved.start[2], resolved.end[2]) - resolved.embed_depth)
-    zmax = float(points[:, 2].max() + z_extent)
+    zmin = float(np.min(points[:, 2] - extents))
+    zmax = float(np.max(points[:, 2] + extents))
     return (xmin, ymin, zmin, xmax, ymax, zmax)
+
+
+def wirebond_domain_error(
+    wirebond: ResolvedWirebond,
+    domain_bounds: tuple[float, ...],
+    tol: float = 1e-4,
+) -> str | None:
+    """Message when a wirebond lies outside ``domain_bounds``, else ``None``."""
+    bounds = wirebond_bounds(wirebond)
+    if (
+        bounds[0] < domain_bounds[0] - tol
+        or bounds[1] < domain_bounds[1] - tol
+        or bounds[2] < domain_bounds[2] - tol
+        or bounds[3] > domain_bounds[3] + tol
+        or bounds[4] > domain_bounds[4] + tol
+        or bounds[5] > domain_bounds[5] + tol
+    ):
+        rounded = tuple(round(v, 2) for v in bounds)
+        return (
+            f"Wirebond {wirebond.name!r} extends outside the simulation domain. "
+            f"Wirebond bounds: {rounded} um; domain bounds: "
+            f"{tuple(round(v, 2) for v in domain_bounds)} um. Enlarge the airbox "
+            "with set_airbox(), move the anchors inside the layout footprint, or "
+            "lower the loop height."
+        )
+    return None
 
 
 def _rotate_vector(vector: np.ndarray, axis: np.ndarray, angle: float) -> np.ndarray:
@@ -717,25 +822,30 @@ def _rotate_vector(vector: np.ndarray, axis: np.ndarray, angle: float) -> np.nda
     )
 
 
-def _centerline_samples(
-    points: np.ndarray,
-    radius: float,
-    arc_segment_angle_deg: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Sample the filleted centerline as positions and unit tangents."""
-    corners: dict[
-        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None
-    ] = {}
-    count = len(points)
-    for index in range(1, count - 1):
+@dataclass(frozen=True)
+class _FilletCorner:
+    """Tangent points, center and sweep of one filleted corner."""
+
+    t1_point: np.ndarray
+    t2_point: np.ndarray
+    center: np.ndarray
+    axis: np.ndarray
+    sweep: float
+
+
+def _fillet_corners(points: np.ndarray, radius: float) -> list[_FilletCorner | None]:
+    """The fillet geometry of every interior waypoint, shared by OCC and preview."""
+    corners: list[_FilletCorner | None] = [None] * len(points)
+    for index in range(1, len(points) - 1):
         a, b, c = points[index - 1], points[index], points[index + 1]
         v1, v2 = a - b, c - b
         l1, l2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if l1 <= 1e-9 or l2 <= 1e-9:
+            continue
         t1, t2 = v1 / l1, v2 / l2
         theta = math.acos(float(np.clip(np.dot(t1, t2), -1.0, 1.0)))
         turn = math.pi - theta
         if turn <= math.radians(_MIN_FILLET_TURN_DEG) or theta < math.radians(0.05):
-            corners[index] = None
             continue
         half = 0.5 * theta
         tangent = radius / math.tan(half)
@@ -749,11 +859,25 @@ def _centerline_samples(
         axis_vector = np.cross(r0, r1)
         axis_norm = float(np.linalg.norm(axis_vector))
         if axis_norm <= 1e-12:
-            corners[index] = None
             continue
-        axis = axis_vector / axis_norm
-        sweep = math.atan2(axis_norm, float(np.dot(r0, r1)))
-        corners[index] = (t1_point, t2_point, center, axis, sweep)
+        corners[index] = _FilletCorner(
+            t1_point,
+            t2_point,
+            center,
+            axis_vector / axis_norm,
+            math.atan2(axis_norm, float(np.dot(r0, r1))),
+        )
+    return corners
+
+
+def _centerline_samples(
+    points: np.ndarray,
+    radius: float,
+    arc_segment_angle_deg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample the filleted centerline as positions and unit tangents."""
+    corners = _fillet_corners(points, radius)
+    count = len(points)
 
     positions: list[np.ndarray] = []
     tangents: list[np.ndarray] = []
@@ -769,25 +893,24 @@ def _centerline_samples(
 
     current = points[0]
     for index in range(1, count - 1):
-        corner = corners.get(index)
+        corner = corners[index]
         if corner is None:
             continue
-        t1_point, t2_point, center, axis, sweep = corner
-        line = t1_point - current
+        line = corner.t1_point - current
         line_length = float(np.linalg.norm(line))
         if line_length > 1e-9:
             line_tangent = line / line_length
             append(current, line_tangent)
-            append(t1_point, line_tangent)
+            append(corner.t1_point, line_tangent)
         else:
-            append(current, np.cross(axis, t1_point - center))
-        r0 = t1_point - center
-        segments = max(1, math.ceil(math.degrees(sweep) / arc_segment_angle_deg))
+            append(current, np.cross(corner.axis, corner.t1_point - corner.center))
+        r0 = corner.t1_point - corner.center
+        segments = max(1, math.ceil(math.degrees(corner.sweep) / arc_segment_angle_deg))
         for step in range(1, segments + 1):
-            angle = sweep * step / segments
-            vector = _rotate_vector(r0, axis, angle)
-            append(center + vector, np.cross(axis, vector))
-        current = t2_point
+            angle = corner.sweep * step / segments
+            vector = _rotate_vector(r0, corner.axis, angle)
+            append(corner.center + vector, np.cross(corner.axis, vector))
+        current = corner.t2_point
 
     end_line = points[-1] - current
     end_length = float(np.linalg.norm(end_line))
@@ -832,7 +955,7 @@ def wirebond_surface_mesh(
     resolved: ResolvedWirebond,
     *,
     bend_resolution: int = 6,
-    circle_segments: int = 12,
+    circle_segments: int = 24,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return a display-only triangle surface for a resolved wirebond.
 
@@ -854,20 +977,12 @@ def wirebond_surface_mesh(
     positions, tangents = _centerline_samples(
         points, resolved.fillet_radius, arc_segment_angle_deg
     )
-    dxy = resolved.end[:2] - resolved.start[:2]
-    span = float(np.hypot(dxy[0], dxy[1]))
-    u_hat = np.array([dxy[0] / span, dxy[1] / span, 0.0])
-    v_hat = np.array([-u_hat[1], u_hat[0], 0.0])
+    _, v_hat = _loop_basis(resolved.start, resolved.end)
     section = _preview_section(resolved, circle_segments)
 
     rings: list[np.ndarray] = []
     for position, tangent in zip(positions, tangents, strict=True):
-        e1 = np.cross(v_hat, tangent)
-        norm = float(np.linalg.norm(e1))
-        if norm <= 1e-12:
-            raise ValueError("Wirebond tangent is parallel to the loop normal.")
-        e1 = e1 / norm
-        e2 = v_hat
+        e1, e2 = _section_frame(tangent, v_hat)
         rings.append(
             position + section[:, 0:1] * e1[None, :] + section[:, 1:2] * e2[None, :]
         )
@@ -898,31 +1013,19 @@ def _add_filleted_wire_occ(
     kernel, points_3d: np.ndarray, radius: float
 ) -> tuple[int, list[int]]:
     """Build an OCC wire of straight segments joined by tangent circular arcs."""
-    n = len(points_3d)
+    corners = _fillet_corners(points_3d, radius)
     curves: list[int] = []
     prev_pt = kernel.addPoint(*points_3d[0].tolist())
-    for i in range(1, n - 1):
-        a, b, c = points_3d[i - 1], points_3d[i], points_3d[i + 1]
-        v1, v2 = a - b, c - b
-        l1, l2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
-        t1, t2 = v1 / l1, v2 / l2
-        theta = math.acos(float(np.clip(np.dot(t1, t2), -1.0, 1.0)))
-        turn = math.pi - theta
-        if turn <= math.radians(_MIN_FILLET_TURN_DEG) or theta < math.radians(0.05):
-            mid = kernel.addPoint(*b.tolist())
+    for i in range(1, len(points_3d) - 1):
+        corner = corners[i]
+        if corner is None:
+            mid = kernel.addPoint(*points_3d[i].tolist())
             curves.append(kernel.addLine(prev_pt, mid))
             prev_pt = mid
             continue
-        half = 0.5 * theta
-        tangent = radius / math.tan(half)
-        t1_point = b + tangent * t1
-        t2_point = b + tangent * t2
-        bisector = t1 + t2
-        bisector = bisector / float(np.linalg.norm(bisector))
-        center = b + (radius / math.sin(half)) * bisector
-        pt_t1 = kernel.addPoint(*t1_point.tolist())
-        pt_center = kernel.addPoint(*center.tolist())
-        pt_t2 = kernel.addPoint(*t2_point.tolist())
+        pt_t1 = kernel.addPoint(*corner.t1_point.tolist())
+        pt_center = kernel.addPoint(*corner.center.tolist())
+        pt_t2 = kernel.addPoint(*corner.t2_point.tolist())
         curves.append(kernel.addLine(prev_pt, pt_t1))
         curves.append(kernel.addCircleArc(pt_t1, pt_center, pt_t2))
         prev_pt = pt_t2
@@ -938,21 +1041,12 @@ def add_wirebond_occ(kernel, resolved: ResolvedWirebond) -> list[int]:
     (hollow conductor) or as a meshed conductor volume.
     """
     points = wirebond_points_3d(resolved)
-    dxy = resolved.end[:2] - resolved.start[:2]
-    span = float(np.hypot(dxy[0], dxy[1]))
-    u_hat = np.array([dxy[0] / span, dxy[1] / span, 0.0])
+    _, v_hat = _loop_basis(resolved.start, resolved.end)
 
     wire_tag, curves = _add_filleted_wire_occ(kernel, points, resolved.fillet_radius)
     first_tangent = points[1] - points[0]
     first_tangent = first_tangent / float(np.linalg.norm(first_tangent))
-    e1 = u_hat - float(np.dot(u_hat, first_tangent)) * first_tangent
-    norm_e1 = float(np.linalg.norm(e1))
-    if norm_e1 < 1e-9:
-        e1 = np.array([1.0, 0.0, 0.0])
-        e1 = e1 - float(np.dot(e1, first_tangent)) * first_tangent
-        norm_e1 = float(np.linalg.norm(e1))
-    e1 = e1 / norm_e1
-    e2 = np.cross(first_tangent, e1)
+    e1, e2 = _section_frame(first_tangent, v_hat)
 
     c0 = points[0]
     if resolved.cross_section_radius <= 0:
@@ -1022,6 +1116,7 @@ __all__ = [
     "resolve_wirebonds",
     "skin_depth_um",
     "wirebond_bounds",
+    "wirebond_domain_error",
     "wirebond_net_links",
     "wirebond_points_3d",
     "wirebond_surface_mesh",

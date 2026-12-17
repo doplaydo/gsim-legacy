@@ -1130,13 +1130,18 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             stub_length: Vertical landing stub length (um).
             fillet_radius: Bend radius (um); must fit the loop segments.
             mesh_size: Explicit element size on the wire surface (um).
-            net: Optional net or terminal name for electrostatic extraction.
+            net: Optional electrical net or port name for electrostatic
+                extraction (a name from ``sim.nets()``); by default the
+                wirebond follows the nets at its anchors. In layer-mode
+                electrostatic terminals a matching terminal name is also
+                accepted.
             start_layer: Stack layer for the start anchor when not taken from
                 a port.
             end_layer: Stack layer for the end anchor.
             start_z: Explicit start height (um).
             end_z: Explicit end height (um).
-            name: Optional unique wirebond name.
+            name: Optional unique wirebond name; re-adding a name replaces
+                that wirebond and moves it to the end.
 
         Returns:
             The wirebond name.
@@ -1430,6 +1435,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             self._wirebonds or [],
             stack,
             simulation_type=self.simulation_type,
+            driven_config=self._get_problem_settings("driven"),
+            eigenmode_config=self._get_problem_settings("eigenmode"),
         )
         return extract_nets(
             geometry,
@@ -1765,7 +1772,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         interactive: bool | None = None,
         mode: Literal["auto", "live", "static"] = "auto",
         bend_resolution: int = 6,
-        circle_segments: int = 12,
+        circle_segments: int = 24,
         layout_opacity: float = 0.55,
     ) -> None:
         """Preview wirebonds in non-mesh 3D with PyVista.
@@ -1802,7 +1809,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         show_layout: bool = True,
         show_dielectrics: bool = False,
         bend_resolution: int = 6,
-        circle_segments: int = 12,
+        circle_segments: int = 24,
     ) -> Path:
         """Export wirebond preview geometry to a non-mesh 3D file.
 
@@ -2016,8 +2023,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 f"simulations, not {self.simulation_type!r}."
             )
 
-        if self._wirebonds and self.simulation_type == "boundarymode":
-            errors.append("Wirebonds are not supported in boundary-mode simulations.")
+        errors.extend(self._wirebond_validation_errors())
 
         valid = len(errors) == 0
         return ValidationResult(valid=valid, errors=errors, warnings=warnings_list)
@@ -2025,6 +2031,87 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     # -------------------------------------------------------------------------
     # Internal helpers
     # -------------------------------------------------------------------------
+
+    def _wirebond_validation_errors(self) -> list[str]:
+        """Resolve wirebonds and check their nets and domain before meshing."""
+        if not self._wirebonds:
+            return []
+        if self.simulation_type == "boundarymode":
+            return ["Wirebonds are not supported in boundary-mode simulations."]
+
+        from gsim.palace.mesh.wirebond import resolve_wirebonds, wirebond_domain_error
+
+        try:
+            stack = self._resolve_stack()
+            resolved = resolve_wirebonds(
+                self._wirebonds,
+                stack,
+                simulation_type=self.simulation_type,
+                driven_config=self._get_problem_settings("driven"),
+                eigenmode_config=self._get_problem_settings("eigenmode"),
+            )
+        except (ValueError, OSError) as error:
+            return [f"Wirebonds: {error}"]
+
+        errors: list[str] = []
+        if (
+            self.simulation_type in ("electrostatic", "electrostatics")
+            and self.geometry is not None
+        ):
+            try:
+                nets = self.nets()
+            except Exception as error:
+                errors.append(f"Wirebonds: {error}")
+            else:
+                allowed = {net.name for net in nets} | {
+                    port for net in nets for port in net.ports
+                }
+                if not self._mesh_by_net():
+                    allowed |= {
+                        terminal.name
+                        for terminal in self._terminals
+                        if getattr(terminal, "name", None)
+                    }
+                errors.extend(
+                    f"Wirebond '{wirebond.name}': net {wirebond.config.net!r} "
+                    f"does not name a net or port ({sorted(allowed)})."
+                    for wirebond in resolved
+                    if wirebond.config.net and wirebond.config.net not in allowed
+                )
+
+        component = self.geometry.component if self.geometry else None
+        if component is not None:
+            try:
+                from gsim.palace.mesh.geometry import (
+                    extract_geometry,
+                    resolve_mesh_domain_bounds,
+                )
+
+                geometry = extract_geometry(component, stack)
+                mesh_config = self.mesh_config
+                airbox_cfg = self._airbox_config or {}
+                margin_x, margin_y = self._resolve_domain_margins(mesh_config)
+                symmetry = self._symmetry_planes[0] if self._symmetry_planes else None
+                domain_bounds = resolve_mesh_domain_bounds(
+                    geometry,
+                    stack,
+                    margin_x=margin_x,
+                    margin_y=margin_y,
+                    air_margin=mesh_config.airbox_margin,
+                    airbox_margin_x=airbox_cfg.get("margin_x"),
+                    airbox_margin_y=airbox_cfg.get("margin_y"),
+                    airbox_z_above=airbox_cfg.get("z_above"),
+                    airbox_z_below=airbox_cfg.get("z_below"),
+                    symmetry_plane=symmetry,
+                )
+            except Exception as error:
+                errors.append(f"Wirebonds: cannot check domain bounds: {error}")
+            else:
+                for wirebond in resolved:
+                    domain_error = wirebond_domain_error(wirebond, domain_bounds)
+                    if domain_error is not None:
+                        errors.append(domain_error)
+        return errors
 
     def _multimode_wave_port_errors(self, wave_ports: list[Any]) -> list[str]:
         """Errors that only multimode wave ports can have.

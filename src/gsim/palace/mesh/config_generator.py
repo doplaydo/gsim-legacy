@@ -521,9 +521,16 @@ def _magnetostatic_boundaries(
         ValueError: If a port is not a current source, a source has no sheet
             in the mesh, or a sheet is also a PEC attribute.
     """
+    if any(info.get("is_wirebond") for info in groups.get("volumes", {}).values()):
+        raise ValueError(
+            "Magnetostatic wirebonds must be PEC surface boundaries; "
+            "conductor_model='solve_inside' is not supported."
+        )
     pec = set(conductor_attrs) | set(pec_attrs)
     for via_groups in groups.get("via_boundary_surfaces", {}).values():
         pec.update(via_groups)
+    for info in groups.get("wirebond_surfaces", {}).values():
+        pec.add(int(info["phys_group"]))
 
     surface_currents: list[dict[str, object]] = []
     for index, port in enumerate(ports, start=1):
@@ -972,11 +979,12 @@ def generate_palace_config(
         wirebond_surfaces = groups.get("wirebond_surfaces", {})
         wirebond_terminal: dict[str, int] = {}
         for wb_name, wb_info in wirebond_surfaces.items():
-            if wb_info.get("net"):
+            requested = wb_info.get("net")
+            if requested and any(terminal.name == requested for terminal in terminals):
                 matches = [
                     i
                     for i, terminal in enumerate(terminals, start=1)
-                    if terminal.name == wb_info["net"]
+                    if terminal.name == requested
                 ]
             else:
                 layers = {wb_info.get("start_layer"), wb_info.get("end_layer")}

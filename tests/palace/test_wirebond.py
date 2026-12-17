@@ -390,7 +390,7 @@ def test_electrostatic_nets_join_wirebond_anchors():
         geometry,
         stack,
         ports,
-        wirebond_links=[(0.0, 0.0, 500.0, 0.0, "m1", "m1")],
+        wirebond_links=[(0.0, 0.0, 1.0, 500.0, 0.0, 1.0, "m1", "m1")],
     )
     assert len(linked) == 1
     assert set(linked.nets[0].ports) == {"p1", "p2"}
@@ -536,3 +536,310 @@ def test_export_gmsh_geometry_brep(tmp_path):
         assert len(volumes) == 2  # substrate slab and one wirebond
     finally:
         gmsh.finalize()
+
+
+def test_explicit_z_anchor_resolves_layer_and_net():
+    component = _pads_component()
+    component.add_polygon(
+        [(-100, -100), (600, -100), (600, 100), (-100, 100)], layer=(2, 0)
+    )
+    stack = _stack()
+    stack.layers["m2"] = Layer(
+        name="m2",
+        gds_layer=(2, 0),
+        zmin=5.0,
+        zmax=6.0,
+        thickness=1.0,
+        material="aluminum",
+        layer_type="conductor",
+    )
+    config = WirebondConfig(
+        name="signal",
+        start=WirebondAnchor(0.0, 0.0, z=1.0),
+        end=WirebondAnchor(500.0, 0.0, z=1.0),
+        profile="jedec4",
+        height=100.0,
+        conductor_model="pec",
+    )
+    resolved = resolve_wirebond(config, stack)
+    assert resolved.start_layer == "m1"
+    assert resolved.end_layer == "m1"
+
+    from gsim.palace.mesh.geometry import extract_geometry
+
+    geometry = extract_geometry(component, stack)
+    ports = [p for p in component.ports if p.port_type == "electrical"]
+    plain = extract_nets(geometry, stack, ports)
+    assert len(plain.nets) == 3
+    linked = extract_nets(
+        geometry,
+        stack,
+        ports,
+        wirebond_links=[
+            (0.0, 0.0, 1.0, 500.0, 0.0, 1.0, resolved.start_layer, resolved.end_layer)
+        ],
+    )
+    assert len(linked.nets) == 2
+    merged = linked.find("p1")[0]
+    assert {layer for layer, _ in merged.members} == {"m1"}
+
+
+def test_electrostatic_explicit_z_anchor_attaches_to_anchor_layer(tmp_path):
+    component = _pads_component()
+    component.add_polygon([(-50, -50), (550, -50), (550, 50), (-50, 50)], layer=(2, 0))
+    stack = _stack()
+    stack.layers["m2"] = Layer(
+        name="m2",
+        gds_layer=(2, 0),
+        zmin=5.0,
+        zmax=6.0,
+        thickness=1.0,
+        material="aluminum",
+        layer_type="conductor",
+    )
+    stack.dielectrics[0]["zmax"] = 10.0
+    sim = ElectrostaticSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(component)
+    sim.set_stack(stack)
+    sim.set_airbox(margin_x=50, margin_y=50, z_above=120, z_below=0)
+    sim.add_wirebond(
+        (0.0, 0.0, 1.0),
+        (500.0, 0.0, 1.0),
+        height=100.0,
+        diameter=15.0,
+        profile="jedec4",
+        conductor_model="pec",
+    )
+    sim.add_terminal("SIGNAL", net="p1")
+    sim.add_terminal("TOP", layer="m2")
+    sim.mesh(refined_mesh_size=6.0, max_mesh_size=40.0)
+    sim.write_config()
+    config = json.loads((tmp_path / "config.json").read_text())
+    wire_pg = sim.mesh_groups["wirebond_surfaces"]["wirebond_0"]["phys_group"]
+    terminal_attrs = {
+        entry["Index"]: entry["Attributes"]
+        for entry in config["Boundaries"]["Terminal"]
+    }
+    assert wire_pg in terminal_attrs[1]
+    assert wire_pg not in terminal_attrs[2]
+
+
+def test_wirebond_net_name_in_net_mode(tmp_path):
+    component = _pads_component()
+    component.add_polygon([(-50, -50), (550, -50), (550, 50), (-50, 50)], layer=(2, 0))
+    stack = _stack()
+    stack.layers["m2"] = Layer(
+        name="m2",
+        gds_layer=(2, 0),
+        zmin=5.0,
+        zmax=6.0,
+        thickness=1.0,
+        material="aluminum",
+        layer_type="conductor",
+    )
+    stack.dielectrics[0]["zmax"] = 10.0
+    sim = ElectrostaticSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(component)
+    sim.set_stack(stack)
+    sim.set_airbox(margin_x=50, margin_y=50, z_above=120, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=100.0,
+        diameter=15.0,
+        profile="jedec4",
+        conductor_model="pec",
+        net="p1",
+    )
+    sim.add_terminal("SIGNAL", net="p1")
+    sim.add_terminal("TOP", layer="m2")
+    sim.mesh(refined_mesh_size=6.0, max_mesh_size=40.0)
+    sim.write_config()
+    config = json.loads((tmp_path / "config.json").read_text())
+    wire_pg = sim.mesh_groups["wirebond_surfaces"]["wirebond_0"]["phys_group"]
+    terminal_attrs = {
+        entry["Index"]: entry["Attributes"]
+        for entry in config["Boundaries"]["Terminal"]
+    }
+    assert wire_pg in terminal_attrs[1]
+
+
+def test_wirebond_terminal_name_is_rejected_in_net_mode(tmp_path):
+    component = _pads_component()
+    stack = _stack()
+    sim = ElectrostaticSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(component)
+    sim.set_stack(stack)
+    sim.set_airbox(margin_x=50, margin_y=50, z_above=120, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=100.0,
+        diameter=15.0,
+        profile="jedec4",
+        conductor_model="pec",
+        net="SIGNAL",
+    )
+    sim.add_terminal("SIGNAL", net="p1")
+    sim.add_terminal("SIGNAL2", net="p2")
+    result = sim.validate_config()
+    assert not result.valid
+    assert any("does not name a net or port" in error for error in result.errors)
+
+
+def test_wirebond_net_name_in_layer_mode_uses_anchor_layers(tmp_path):
+    component = _pads_component()
+    component.add_polygon([(-50, -50), (550, -50), (550, 50), (-50, 50)], layer=(2, 0))
+    stack = _stack()
+    stack.layers["m2"] = Layer(
+        name="m2",
+        gds_layer=(2, 0),
+        zmin=5.0,
+        zmax=6.0,
+        thickness=1.0,
+        material="aluminum",
+        layer_type="conductor",
+    )
+    stack.dielectrics[0]["zmax"] = 10.0
+    sim = ElectrostaticSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(component)
+    sim.set_stack(stack)
+    sim.set_airbox(margin_x=50, margin_y=50, z_above=120, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=100.0,
+        diameter=15.0,
+        profile="jedec4",
+        conductor_model="pec",
+        net="p1",
+    )
+    sim.add_terminal("SIGNAL", layer="m1")
+    sim.add_terminal("TOP", layer="m2")
+    sim.mesh(refined_mesh_size=6.0, max_mesh_size=40.0)
+    sim.write_config()
+    config = json.loads((tmp_path / "config.json").read_text())
+    wire_pg = sim.mesh_groups["wirebond_surfaces"]["wirebond_0"]["phys_group"]
+    terminal_attrs = {
+        entry["Index"]: entry["Attributes"]
+        for entry in config["Boundaries"]["Terminal"]
+    }
+    assert wire_pg in terminal_attrs[1]
+    assert wire_pg not in terminal_attrs[2]
+
+
+def test_horizontal_custom_profile_builds_occ_solid(kernel):
+    config = _wirebond(
+        profile="custom",
+        height=None,
+        waypoints=[(0.0, 0.0), (500.0, 0.0)],
+        conductor_model="pec",
+    )
+    resolved = resolve_wirebond(config, _stack())
+    volumes = add_wirebond_occ(kernel, resolved)
+    assert kernel.getMass(3, volumes[0]) > 0
+    vertices, faces = wirebond_surface_mesh(resolved)
+    assert np.isfinite(vertices).all()
+    assert len(faces) > 0
+
+
+def test_embed_depth_needs_vertical_end_segment():
+    config = _wirebond(
+        profile="custom",
+        height=None,
+        waypoints=[(0.0, 0.0), (0.0, 100.0), (400.0, 100.0), (500.0, 0.0)],
+        embed_depth=10.0,
+        conductor_model="pec",
+    )
+    with pytest.raises(ValueError, match="vertical landing segment at both anchors"):
+        resolve_wirebond(config, _stack())
+
+
+def test_wirebond_bounds_follow_custom_waypoint_dips():
+    config = _wirebond(
+        profile="custom",
+        height=None,
+        diameter=1.0,
+        waypoints=[
+            (0.0, 0.0),
+            (100.0, -50.0),
+            (250.0, 100.0),
+            (400.0, -50.0),
+            (500.0, 0.0),
+        ],
+        conductor_model="pec",
+    )
+    resolved = resolve_wirebond(config, _stack())
+    bounds = wirebond_bounds(resolved)
+    assert bounds[2] < resolved.start[2] - 49.0
+    assert bounds[5] > resolved.start[2] + 99.0
+
+
+def test_magnetostatic_wirebond_is_pec_and_rejects_lossy_models():
+    stack = _stack()
+    resolved = resolve_wirebond(
+        _wirebond(conductor_model="auto"), stack, simulation_type="magnetostatic"
+    )
+    assert resolved.conductor_model == "pec"
+    with pytest.raises(ValueError, match="perfect conductors"):
+        resolve_wirebond(
+            _wirebond(conductor_model="surface_impedance"),
+            stack,
+            simulation_type="magnetostatic",
+        )
+
+
+def test_validate_config_reports_bad_wirebonds_before_meshing(tmp_path):
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(_pads_component())
+    sim.set_stack(_stack())
+    sim.add_wirebond("p1", "p2", height=0.1, profile="jedec4", conductor_model="pec")
+    result = sim.validate_config()
+    assert not result.valid
+    assert any("Wirebonds:" in error for error in result.errors)
+
+    sim2 = DrivenSim()
+    sim2.set_output_dir(tmp_path / "domain")
+    sim2.set_geometry(_pads_component())
+    sim2.set_stack(_stack())
+    sim2.set_airbox(margin_x=100.0, margin_y=100.0, z_above=50.0, z_below=0.0)
+    sim2.add_wirebond("p1", "p2", height=500.0, profile="jedec4", conductor_model="pec")
+    domain_result = sim2.validate_config()
+    assert not domain_result.valid
+    assert any(
+        "outside the simulation domain" in error for error in domain_result.errors
+    )
+
+
+@pytest.mark.parametrize(
+    ("cross_section", "extra"),
+    [
+        ("circle", {}),
+        ("ribbon", {"ribbon_width": 30.0, "ribbon_thickness": 10.0}),
+    ],
+)
+def test_preview_surface_matches_occ_volume_for_circle_and_ribbon(
+    kernel, cross_section, extra
+):
+    stack = _stack()
+    wirebond = resolve_wirebond(
+        _wirebond(
+            profile="jedec5",
+            height=100.0,
+            diameter=20.0,
+            cross_section=cross_section,
+            **extra,
+        ),
+        stack,
+    )
+    volumes = add_wirebond_occ(kernel, wirebond)
+    occ_volume = kernel.getMass(3, volumes[0])
+    vertices, faces = wirebond_surface_mesh(wirebond)
+    a, b, c = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
+    preview_volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+    assert preview_volume == pytest.approx(occ_volume, rel=0.02)

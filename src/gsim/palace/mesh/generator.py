@@ -38,7 +38,7 @@ from .symmetry import clamp_xy_bounds
 from .wirebond import (
     add_wirebond_occ,
     resolve_wirebonds,
-    wirebond_bounds,
+    wirebond_domain_error,
     wirebond_net_links,
 )
 
@@ -1084,18 +1084,18 @@ def _setup_mesh_fields(
 
     wirebond_entries: list[tuple[str, dict, list[int]]] = []
     for name, info in groups.get("wirebond_surfaces", {}).items():
-        curves: set[int] = set()
+        surface_curves: set[int] = set()
         for stag in info.get("tags", []):
             try:
-                curves.update(gmsh_utils.get_boundary_lines(int(stag), kernel))
+                surface_curves.update(gmsh_utils.get_boundary_lines(int(stag), kernel))
             except Exception:
                 logger.debug("Could not get wirebond face lines for %s", name)
-        if curves:
-            wirebond_entries.append((name, info, sorted(curves)))
+        if surface_curves:
+            wirebond_entries.append((name, info, sorted(surface_curves)))
     for name, info in groups.get("volumes", {}).items():
         if not info.get("is_wirebond"):
             continue
-        curves: set[int] = set()
+        volume_curves: set[int] = set()
         for vtag in info.get("tags", []):
             try:
                 boundary = gmsh.model.getBoundary(
@@ -1107,13 +1107,15 @@ def _setup_mesh_fields(
                 if bdim != 2:
                     continue
                 try:
-                    curves.update(gmsh_utils.get_boundary_lines(int(btag), kernel))
+                    volume_curves.update(
+                        gmsh_utils.get_boundary_lines(int(btag), kernel)
+                    )
                 except Exception:
                     logger.debug("Could not get wirebond face lines for %s", name)
-        if curves:
-            wirebond_entries.append((name, info, sorted(curves)))
+        if volume_curves:
+            wirebond_entries.append((name, info, sorted(volume_curves)))
 
-    for index, (_name, info, curves) in enumerate(wirebond_entries):
+    for index, (_name, info, wirebond_curves) in enumerate(wirebond_entries):
         feature = float(info.get("feature_size", 25.0))
         requested = info.get("mesh_size")
         if requested is not None:
@@ -1127,7 +1129,7 @@ def _setup_mesh_fields(
         distance_id = 1000 + 2 * index
         threshold_id = distance_id + 1
         field_id = gmsh_utils.setup_mesh_refinement(
-            curves,
+            wirebond_curves,
             size_min,
             max_cellsize,
             sampling=400,
@@ -1141,7 +1143,7 @@ def _setup_mesh_fields(
             "Wirebond mesh field %s: %d curves, size %.3g..%.3g um "
             "(dist %.3g..%.3g um)",
             _name,
-            len(curves),
+            len(wirebond_curves),
             size_min,
             max_cellsize,
             dist_min,
@@ -1993,23 +1995,9 @@ def generate_mesh(
         logger.info("Adding wirebonds...")
         wirebond_volumes: dict[str, list[int]] = {}
         for wirebond in resolved_wirebonds:
-            bounds = wirebond_bounds(wirebond)
-            tol = 1e-4
-            if (
-                bounds[0] < domain_bounds[0] - tol
-                or bounds[1] < domain_bounds[1] - tol
-                or bounds[2] < domain_bounds[2] - tol
-                or bounds[3] > domain_bounds[3] + tol
-                or bounds[4] > domain_bounds[4] + tol
-                or bounds[5] > domain_bounds[5] + tol
-            ):
-                raise ValueError(
-                    f"Wirebond {wirebond.name!r} extends outside the simulation "
-                    f"domain. Wirebond bounds: {tuple(round(v, 2) for v in bounds)} "
-                    f"um; domain bounds: {tuple(round(v, 2) for v in domain_bounds)} "
-                    "um. Enlarge the airbox with set_airbox(), move the anchors "
-                    "inside the layout footprint, or lower the loop height."
-                )
+            domain_error = wirebond_domain_error(wirebond, domain_bounds)
+            if domain_error is not None:
+                raise ValueError(domain_error)
             wirebond_volumes[wirebond.name] = add_wirebond_occ(kernel, wirebond)
             logger.info(
                 "  Wirebond %s: %s, %s, fillet %.3g um",
@@ -2118,13 +2106,14 @@ def generate_mesh(
                     continue
                 net_obj = None
                 if wirebond.config.net:
-                    found = nets.find(wirebond.config.net)
-                    net_obj = found[0] if found else None
-                    if net_obj is None:
+                    try:
+                        found = nets.find(wirebond.config.net)
+                    except KeyError as error:
                         raise ValueError(
-                            f"Wirebond {wirebond.name!r}: no net named "
-                            f"{wirebond.config.net!r}."
-                        )
+                            f"Wirebond {wirebond.name!r}: no net or port named "
+                            f"{wirebond.config.net!r}; use a name from sim.nets()."
+                        ) from error
+                    net_obj = found[0] if found else None
                 else:
                     for (x, y), layer in (
                         ((wirebond.start[0], wirebond.start[1]), wirebond.start_layer),

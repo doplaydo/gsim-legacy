@@ -85,7 +85,10 @@ class WirebondConfig(BaseModel):
     )
     net: str | None = Field(
         default=None,
-        description="Optional net or terminal name for electrostatic extraction.",
+        description=(
+            "Optional electrical net or port name for electrostatic extraction. "
+            "By default the wirebond follows the nets at its anchors."
+        ),
     )
 
     @field_validator("name")
