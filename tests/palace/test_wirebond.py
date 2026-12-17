@@ -1,0 +1,538 @@
+"""Tests for 3D wirebond geometry and Palace mesh/config integration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import gdsfactory as gf
+import gmsh
+import meshio
+import numpy as np
+import pytest
+
+from gsim.common.stack import Layer, LayerStack
+from gsim.palace import DrivenSim, ElectrostaticSim, WirebondAnchor, WirebondConfig
+from gsim.palace.mesh.generator import generate_mesh
+from gsim.palace.mesh.nets import extract_nets
+from gsim.palace.mesh.wirebond import (
+    add_wirebond_occ,
+    resolve_wirebond,
+    resolve_wirebonds,
+    skin_depth_um,
+    wirebond_bounds,
+    wirebond_surface_mesh,
+    wirebond_waypoints_2d,
+)
+from gsim.palace.models import DrivenConfig
+
+
+def _stack(*, thickness: float = 20.0) -> LayerStack:
+    return LayerStack(
+        layers={
+            "m1": Layer(
+                name="m1",
+                gds_layer=(1, 0),
+                zmin=0.0,
+                zmax=1.0,
+                thickness=1.0,
+                material="aluminum",
+                layer_type="conductor",
+            )
+        },
+        materials={
+            "aluminum": {"type": "conductor", "conductivity": 3.77e7},
+            "gold": {"type": "conductor", "conductivity": 4.1e7},
+            "sio2": {"type": "dielectric", "permittivity": 3.9},
+            "air": {"type": "dielectric", "permittivity": 1.0},
+        },
+        dielectrics=[
+            {"name": "ox", "zmin": -thickness, "zmax": 0.0, "material": "sio2"}
+        ],
+    )
+
+
+def _pads_component() -> gf.Component:
+    gf.gpdk.PDK.activate()
+    component = gf.Component()
+    component.add_polygon([(-50, -50), (100, -50), (100, 50), (-50, 50)], layer=(1, 0))
+    component.add_polygon([(400, -50), (550, -50), (550, 50), (400, 50)], layer=(1, 0))
+    component.add_port(
+        name="p1",
+        center=(0, 0),
+        width=30,
+        orientation=180,
+        layer=(1, 0),
+        port_type="electrical",
+    )
+    component.add_port(
+        name="p2",
+        center=(500, 0),
+        width=30,
+        orientation=0,
+        layer=(1, 0),
+        port_type="electrical",
+    )
+    return component
+
+
+def _wirebond(**overrides) -> WirebondConfig:
+    defaults = {
+        "name": "signal",
+        "start": WirebondAnchor(0.0, 0.0, gds_layer=(1, 0)),
+        "end": WirebondAnchor(500.0, 0.0, gds_layer=(1, 0)),
+        "profile": "jedec4",
+        "height": 100.0,
+        "conductor_model": "surface_impedance",
+    }
+    defaults.update(overrides)
+    return WirebondConfig(**defaults)
+
+
+def _mesh(
+    tmp_path: Path,
+    wirebonds: list[WirebondConfig],
+    *,
+    simulation_type: str = "driven",
+    fmin: float = 10e9,
+):
+    stack = _stack()
+    driven = (
+        DrivenConfig(fmin=fmin, fmax=max(fmin * 2, 20e9), num_points=3)
+        if simulation_type == "driven"
+        else None
+    )
+    return generate_mesh(
+        _pads_component(),
+        stack,
+        [],
+        tmp_path,
+        simulation_type=simulation_type,
+        driven_config=driven,
+        wirebonds=wirebonds,
+        refined_mesh_size=6.0,
+        max_mesh_size=40.0,
+        margin_x=100.0,
+        margin_y=100.0,
+        airbox_z_above=200.0,
+        airbox_z_below=0.0,
+        airbox_margin_x=100.0,
+        airbox_margin_y=100.0,
+        verbosity=0,
+    )
+
+
+def test_jedec_waypoint_profiles():
+    jedec4 = wirebond_waypoints_2d(500, 100, profile="jedec4", stub_length=25.0)
+    assert np.allclose(jedec4[0], (0, 0))
+    assert np.allclose(jedec4[-1], (500, 0))
+    assert np.isclose(jedec4[:, 1].max(), 100.0)
+    assert np.allclose(jedec4[1], (0, 100))
+    assert np.allclose(jedec4[2], (500 / 8, 100))
+
+    jedec5 = wirebond_waypoints_2d(
+        500, 150, profile="jedec5", beta_deg=25.0, stub_length=31.25
+    )
+    assert len(jedec5) == 7
+    assert np.allclose(jedec5[1], (0, 31.25))
+    assert np.isclose(jedec5[:, 1].max(), 150.0)
+    assert np.allclose(jedec5[-1], (500, 0))
+    # knee sits on the landing line to the top of the end stub
+    z_knee = jedec5[4, 1]
+    assert np.isclose(z_knee, 31.25 + 250 * np.tan(np.radians(25.0)))
+
+    low = wirebond_waypoints_2d(500, 80, profile="low", stub_length=25.0)
+    assert len(low) == 6
+    assert np.isclose(low[:, 1].max(), 80.0)
+
+
+def test_jedec5_clamps_to_low_profile_when_knee_exceeds_apex(caplog):
+    with caplog.at_level("WARNING"):
+        points = wirebond_waypoints_2d(
+            1000, 100, profile="jedec5", beta_deg=25.0, stub_length=25.0
+        )
+    assert len(points) == 6
+    assert "low-profile" in caplog.text
+    assert np.isclose(points[:, 1].max(), 100.0)
+
+
+def test_low_profile_rejects_impossible_apex():
+    with pytest.raises(ValueError, match="height is too large"):
+        wirebond_waypoints_2d(400, 200, profile="low", beta_deg=25.0, stub_length=31.25)
+
+
+def test_custom_waypoints_must_meet_anchors():
+    with pytest.raises(ValueError, match="start at"):
+        wirebond_waypoints_2d(
+            500,
+            profile="custom",
+            waypoints=[(1, 0), (500, 0)],
+        )
+
+
+@pytest.mark.parametrize(
+    ("sizing", "factor"),
+    [
+        ("inscribed", 1.0),
+        ("equal_area", 0.5 / np.sqrt((6 / (2 * np.pi)) * np.sin(2 * np.pi / 6)) / 0.5),
+        (
+            "equal_perimeter",
+            0.5 / ((6 / np.pi) * np.sin(np.pi / 6)) / 0.5,
+        ),
+    ],
+)
+def test_polygon_section_sizing(sizing, factor):
+    stack = _stack()
+    wirebond = resolve_wirebond(
+        _wirebond(sizing=sizing, diameter=25.0), stack, simulation_type="driven"
+    )
+    assert wirebond.cross_section_radius == pytest.approx(12.5 * factor)
+
+
+def test_circle_ribbon_and_octagon_sections():
+    stack = _stack()
+    circle = resolve_wirebond(
+        _wirebond(cross_section="circle"), stack, simulation_type="driven"
+    )
+    assert circle.cross_section_radius == pytest.approx(12.5)
+    assert circle.n_facets is None
+
+    octagon = resolve_wirebond(
+        _wirebond(cross_section="oct"), stack, simulation_type="driven"
+    )
+    expected_oct = 12.5 / np.sqrt((8 / (2 * np.pi)) * np.sin(2 * np.pi / 8))
+    assert octagon.cross_section_radius == pytest.approx(expected_oct)
+    assert octagon.n_facets == 8
+
+    ribbon = resolve_wirebond(
+        _wirebond(
+            cross_section="ribbon",
+            ribbon_width=50.0,
+            ribbon_thickness=25.0,
+        ),
+        stack,
+        simulation_type="driven",
+    )
+    assert ribbon.cross_section_radius == pytest.approx(12.5)
+    assert ribbon.ribbon_width == 50.0
+    assert ribbon.ribbon_thickness == 25.0
+
+
+def test_fillet_radius_validation():
+    stack = _stack()
+    config = _wirebond(fillet_radius=5.0)
+    with pytest.raises(ValueError, match="below the minimum"):
+        resolve_wirebond(config, stack, simulation_type="driven")
+
+    tight = _wirebond(
+        profile="low",
+        height=25.0,
+        fillet_radius=25.0,
+        stub_length=10.0,
+    )
+    with pytest.raises(ValueError, match=r"does not fit|too tight"):
+        resolve_wirebond(tight, stack, simulation_type="driven")
+
+
+def test_auto_conductor_model_uses_skin_depth():
+    stack = _stack()
+    delta = skin_depth_um(10e9, 4.1e7)
+    assert 12.5 / delta >= 8.0
+
+    high = resolve_wirebond(
+        _wirebond(conductor_model="auto", profile="jedec4", height=100.0),
+        stack,
+        simulation_type="driven",
+        driven_config=DrivenConfig(fmin=10e9, fmax=20e9, num_points=2),
+    )
+    assert high.conductor_model == "surface_impedance"
+
+    low = resolve_wirebond(
+        _wirebond(conductor_model="auto", profile="jedec4", height=100.0),
+        stack,
+        simulation_type="driven",
+        driven_config=DrivenConfig(fmin=0.1e9, fmax=1e9, num_points=2),
+    )
+    assert low.conductor_model == "solve_inside"
+
+
+def test_pec_and_electrostatic_models():
+    stack = _stack()
+    pec = resolve_wirebond(_wirebond(conductor_model="pec", material="pec"), stack)
+    assert pec.conductor_model == "pec"
+
+    electrostatic = resolve_wirebond(
+        _wirebond(conductor_model="auto"), stack, simulation_type="electrostatic"
+    )
+    assert electrostatic.conductor_model == "surface_impedance"
+    with pytest.raises(ValueError, match="electrostatic"):
+        resolve_wirebond(
+            _wirebond(conductor_model="solve_inside"),
+            stack,
+            simulation_type="electrostatic",
+        )
+
+
+def test_anchor_height_from_port_and_layer():
+    component = _pads_component()
+    sim = DrivenSim()
+    sim.set_geometry(component)
+    sim.set_stack(_stack())
+    name = sim.add_wirebond("p1", "p2", height=80.0, profile="jedec4")
+    assert name == "wirebond_0"
+    assert sim._wirebonds[0].start.z is None
+    assert sim._wirebonds[0].start.gds_layer == (1, 0)
+    resolved = resolve_wirebond(sim._wirebonds[0], sim._resolve_stack())
+    assert resolved.start[2] == pytest.approx(1.0)
+    assert resolved.start_layer == "m1"
+
+
+def test_duplicate_wirebond_names_raise():
+    stack = _stack()
+    with pytest.raises(ValueError, match="Duplicate wirebond names"):
+        resolve_wirebonds([_wirebond(), _wirebond()], stack)
+
+
+@pytest.mark.parametrize(
+    ("profile", "height"),
+    [("jedec4", 150.0), ("jedec5", 100.0), ("low", 80.0)],
+)
+def test_occ_solid_has_flat_feet(kernel, profile, height):
+    stack = _stack()
+    wirebond = resolve_wirebond(
+        _wirebond(profile=profile, height=height), stack, simulation_type="driven"
+    )
+    volumes = add_wirebond_occ(kernel, wirebond)
+    assert len(volumes) == 1
+    bbox = kernel.getBoundingBox(3, volumes[0])
+    assert bbox[2] == pytest.approx(1.0)
+    assert bbox[5] > 1.0 + height
+    assert kernel.getMass(3, volumes[0]) > 0
+
+
+def test_surface_impedance_wirebond_mesh_and_config(tmp_path):
+    result = _mesh(tmp_path, [_wirebond()])
+    assert result.mesh_stats["sicn"]["invalid"] == 0
+    assert "signal" in result.groups["wirebond_surfaces"]
+    info = result.groups["wirebond_surfaces"]["signal"]
+    assert info["conductor_model"] == "surface_impedance"
+    assert "signal" not in result.groups["volumes"]
+
+    config = json.loads(result.config_path.read_text())
+    conductivity = config["Boundaries"]["Conductivity"]
+    wire_entry = next(
+        entry for entry in conductivity if info["phys_group"] in entry["Attributes"]
+    )
+    assert wire_entry["Conductivity"] == pytest.approx(4.1e7)
+    assert "Thickness" not in wire_entry
+
+    mesh = meshio.read(str(result.mesh_path))
+    assert "wirebond_signal" in mesh.field_data
+    assert "signal" in result.groups["wirebond_surfaces"]
+
+
+def test_pec_wirebond_config(tmp_path):
+    result = _mesh(tmp_path, [_wirebond(conductor_model="pec")])
+    config = json.loads(result.config_path.read_text())
+    pg = result.groups["wirebond_surfaces"]["signal"]["phys_group"]
+    assert pg in config["Boundaries"]["PEC"]["Attributes"]
+    assert all(
+        pg not in entry["Attributes"]
+        for entry in config["Boundaries"].get("Conductivity", [])
+    )
+
+
+def test_solve_inside_wirebond_adds_volume_material(tmp_path):
+    result = _mesh(tmp_path, [_wirebond(conductor_model="solve_inside")])
+    assert "wirebond_signal" in result.groups["volumes"]
+    volume_info = result.groups["volumes"]["wirebond_signal"]
+    assert volume_info["is_wirebond"] is True
+    assert result.groups.get("wirebond_surfaces") is None
+
+    config = json.loads(result.config_path.read_text())
+    material = next(
+        entry
+        for entry in config["Domains"]["Materials"]
+        if volume_info["phys_group"] in entry["Attributes"]
+    )
+    assert material["Conductivity"] == pytest.approx(4.1e7)
+    assert material["Permittivity"] == pytest.approx(1.0)
+    assert all(
+        volume_info["phys_group"] not in entry["Attributes"]
+        for entry in config["Boundaries"].get("Conductivity", [])
+    )
+
+
+def test_wirebond_outside_domain_raises(tmp_path):
+    with pytest.raises(ValueError, match="outside the simulation domain"):
+        _mesh(tmp_path, [_wirebond(height=500.0)])
+
+
+def test_wirebond_bounds_include_loop_height():
+    stack = _stack()
+    wirebond = resolve_wirebond(_wirebond(height=100.0), stack)
+    bounds = wirebond_bounds(wirebond)
+    assert bounds[2] == pytest.approx(1.0)
+    assert bounds[5] > 101.0
+
+
+def test_electrostatic_nets_join_wirebond_anchors():
+    component = _pads_component()
+    stack = _stack()
+    geometry = __import__(
+        "gsim.palace.mesh.geometry", fromlist=["extract_geometry"]
+    ).extract_geometry(component, stack)
+    ports = [p for p in component.ports if p.port_type == "electrical"]
+    plain = extract_nets(geometry, stack, ports)
+    assert len(plain) == 2
+
+    linked = extract_nets(
+        geometry,
+        stack,
+        ports,
+        wirebond_links=[(0.0, 0.0, 500.0, 0.0, "m1", "m1")],
+    )
+    assert len(linked) == 1
+    assert set(linked.nets[0].ports) == {"p1", "p2"}
+
+
+def test_electrostatic_wirebond_terminal_assignment(tmp_path):
+    component = _pads_component()
+    component.add_polygon([(-50, -50), (550, -50), (550, 50), (-50, 50)], layer=(2, 0))
+    stack = _stack()
+    stack.layers["m2"] = Layer(
+        name="m2",
+        gds_layer=(2, 0),
+        zmin=5.0,
+        zmax=6.0,
+        thickness=1.0,
+        material="aluminum",
+        layer_type="conductor",
+    )
+    stack.dielectrics[0]["zmax"] = 10.0
+    sim = ElectrostaticSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(component)
+    sim.set_stack(stack)
+    sim.set_airbox(margin_x=50, margin_y=50, z_above=120, z_below=0)
+    sim.add_wirebond("p1", "p2", height=100.0, diameter=15.0, profile="jedec4")
+    sim.add_terminal("SIGNAL", net="p1")
+    sim.add_terminal("TOP", layer="m2")
+    assert len(sim.nets()) == 2
+
+    sim.mesh(refined_mesh_size=6.0, max_mesh_size=40.0)
+    sim.write_config()
+    config = json.loads((tmp_path / "config.json").read_text())
+    wire_pg = sim.mesh_groups["wirebond_surfaces"]["wirebond_0"]["phys_group"]
+    terminal_attrs = {
+        entry["Index"]: entry["Attributes"]
+        for entry in config["Boundaries"]["Terminal"]
+    }
+    assert wire_pg in terminal_attrs[1]
+    assert wire_pg not in terminal_attrs[2]
+
+
+def test_driven_sim_add_wirebond_passes_to_mesh(tmp_path):
+    component = _pads_component()
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(component)
+    sim.set_stack(_stack())
+    sim.set_airbox(margin_x=100, margin_y=100, z_above=200, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=80.0,
+        profile="jedec4",
+        conductor_model="surface_impedance",
+    )
+    sim.mesh(refined_mesh_size=6, max_mesh_size=40)
+    assert "wirebond_0" in sim.mesh_groups["wirebond_surfaces"]
+
+
+def test_preview_surface_matches_occ_volume(kernel):
+    stack = _stack()
+    wirebond = resolve_wirebond(
+        _wirebond(profile="jedec5", height=100.0, diameter=20.0), stack
+    )
+    volumes = add_wirebond_occ(kernel, wirebond)
+    occ_volume = kernel.getMass(3, volumes[0])
+    vertices, faces = wirebond_surface_mesh(wirebond)
+    a, b, c = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
+    preview_volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+    assert preview_volume > 0
+    assert preview_volume == pytest.approx(occ_volume, rel=0.01)
+    assert len(vertices) == len(np.unique(vertices, axis=0))
+
+
+def test_preview_bend_resolution_controls_faceting():
+    stack = _stack()
+    wirebond = resolve_wirebond(
+        _wirebond(profile="low", height=80.0, diameter=25.0), stack
+    )
+    coarse_v, coarse_f = wirebond_surface_mesh(wirebond, bend_resolution=4)
+    fine_v, fine_f = wirebond_surface_mesh(wirebond, bend_resolution=8)
+    assert len(fine_v) > len(coarse_v)
+    assert len(fine_f) > len(coarse_f)
+    with pytest.raises(ValueError, match="bend_resolution"):
+        wirebond_surface_mesh(wirebond, bend_resolution=0)
+
+
+def test_wirebond_preview_plot_and_exports(tmp_path):
+    component = _pads_component()
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path / "sim")
+    sim.set_geometry(component)
+    sim.set_stack(_stack())
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=100.0,
+        diameter=15.0,
+        conductor_model="surface_impedance",
+    )
+    image = tmp_path / "wirebonds.png"
+    sim.plot_wirebonds_3d(
+        output=image,
+        show_dielectrics=True,
+        mode="static",
+    )
+    assert image.exists()
+    assert image.stat().st_size > 0
+
+    stl = sim.export_wirebonds_3d(tmp_path / "wirebonds.stl")
+    assert stl.exists()
+    assert stl.stat().st_size > 0
+
+    trimesh = pytest.importorskip("trimesh")
+    glb = sim.export_wirebonds_3d(tmp_path / "wirebonds.glb")
+    assert glb.exists()
+    scene = trimesh.load(glb)
+    assert scene.geometry
+
+
+def test_export_gmsh_geometry_brep(tmp_path):
+    component = _pads_component()
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path / "sim")
+    sim.set_geometry(component)
+    sim.set_stack(_stack())
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=100.0,
+        diameter=15.0,
+        conductor_model="surface_impedance",
+    )
+    path = sim.export_gmsh_geometry(tmp_path / "geometry.brep")
+    assert path.exists()
+    assert path.stat().st_size > 0
+
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        gmsh.open(str(path))
+        volumes = gmsh.model.getEntities(3)
+        assert len(volumes) == 2  # substrate slab and one wirebond
+    finally:
+        gmsh.finalize()
