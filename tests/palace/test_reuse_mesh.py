@@ -214,6 +214,7 @@ _STATE = (
     "_airbox_config",
     "_pec_blocks",
     "_symmetry_planes",
+    "_wirebonds",
     "_last_mesh_result",
     "_last_ports",
     "_mesh_fingerprint",
@@ -1854,3 +1855,57 @@ def test_direct_periodic_mesh_of_a_driven_sim_is_not_refused(
 
     assert fake_gmsh.calls == 1
     assert "Absorbing" in _boundaries(sim)
+
+
+def _strap_wirebond(sim) -> None:
+    sim.add_wirebond(
+        (0.5, 0.5),
+        (9.5, 0.5),
+        start_layer="m1",
+        end_layer="m1",
+        height=3.0,
+        profile="jedec4",
+        diameter=0.5,
+        conductor_model="pec",
+        name="strap",
+    )
+
+
+def test_reuse_copies_wirebonds_and_refuses_a_changed_one(make_sim, tmp_path) -> None:
+    source = make_sim(EigenmodeSim, tmp_path / "eigen")
+    _strap_wirebond(source)
+    source.mesh(verbose=False)
+    receiver = make_sim(DrivenSim, tmp_path / "driven")
+
+    receiver.reuse_mesh(source)
+
+    assert [wb.name for wb in receiver._wirebonds] == ["strap"]
+    assert receiver._wirebonds[0] is not source._wirebonds[0]
+    assert receiver._wirebonds[0].model_dump() == source._wirebonds[0].model_dump()
+    receiver._wirebonds[0].height = 2.5
+    assert source._wirebonds[0].height == 3.0
+    with pytest.raises(ValueError, match="wirebond 'strap'"):
+        receiver.write_config(validate_mesh=False)
+
+
+def test_reuse_refuses_a_wirebond_added_after_mesh(
+    make_sim, meshed_eigen, tmp_path
+) -> None:
+    receiver = make_sim(DrivenSim, tmp_path / "driven")
+    receiver.reuse_mesh(meshed_eigen)
+    _strap_wirebond(receiver)
+
+    with pytest.raises(ValueError, match=r"wirebond 'strap' \(added\)"):
+        receiver.write_config(validate_mesh=False)
+
+
+def test_reuse_refuses_a_source_with_a_wirebond_added_after_mesh(
+    make_sim, tmp_path
+) -> None:
+    source = make_sim(EigenmodeSim, tmp_path / "eigen")
+    source.mesh(verbose=False)
+    _strap_wirebond(source)
+    receiver = make_sim(DrivenSim, tmp_path / "driven")
+
+    with pytest.raises(ValueError, match=r"wirebond 'strap' \(added\)"):
+        receiver.reuse_mesh(source)

@@ -440,6 +440,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             pec_blocks=self._pec_blocks,
             symmetry_planes=self._symmetry_planes,
             port_configs=_all_ports(self._port_lists()),
+            wirebonds=self._wirebonds,
         )
 
     def _port_lists(self) -> dict[str, list[PortDeclaration]]:
@@ -3050,7 +3051,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         Copied from the source, as independent copies that replace what this
         simulation had: the geometry, the stack and its settings, the
         material overrides, the airbox, the PEC blocks, the symmetry plane,
-        the mesh settings the source's mesh was made with (as
+        the wirebonds, the mesh settings the source's mesh was made with (as
         ``mesh_config``, after presets and auto-sizing) and the port
         declarations. The geometry copy is flat:
         it has the source's polygons and ports but no instances, so it shares
@@ -3077,8 +3078,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         Give each simulation its own output directory. The mesh fixes the
         layout and component ports, the stack layers and dielectric regions,
         which materials are air-like, the airbox, the PEC blocks, the
-        symmetry plane and the port geometry. Each ``write_config()`` checks
-        them first and raises ``ValueError`` naming what changed; call
+        symmetry plane, the wirebonds and the port geometry. Each
+        ``write_config()`` checks them first and raises ``ValueError`` naming
+        what changed; call
         ``mesh()`` on this simulation to mesh its current state, or
         ``reuse_mesh(source)`` again to take the source's inputs back,
         Port geometry included.
@@ -3231,6 +3233,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         )
         pec_blocks = [block.model_copy(deep=True) for block in source._pec_blocks]
         symmetry_planes = [p.model_copy(deep=True) for p in source._symmetry_planes]
+        wirebonds = [wb.model_copy(deep=True) for wb in source._wirebonds]
 
         last_ports = copy.deepcopy(source._last_ports)
         port_info = copy.deepcopy(source_result.port_info)
@@ -3268,6 +3271,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             pec_blocks=pec_blocks,
             symmetry_planes=symmetry_planes,
             port_configs=port_configs,
+            wirebonds=wirebonds,
         )
         if changes := describe_changes(recorded, current):
             raise ValueError(
@@ -3330,6 +3334,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         self._airbox_config = airbox_config
         self._pec_blocks = pec_blocks
         self._symmetry_planes = symmetry_planes
+        self._wirebonds = wirebonds
         self._configured_ports = True
         self._last_ports = last_ports
         self._last_mesh_result = mesh_result
@@ -3383,7 +3388,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             raise ValueError(
                 f"This {name} reuses a mesh, and its mesh inputs changed after "
                 f"reuse_mesh(): {', '.join(changes)}. A reused mesh cannot follow "
-                "geometry, stack, airbox, PEC, symmetry or Port geometry changes. "
+                "geometry, stack, airbox, PEC, symmetry, wirebond or Port "
+                "geometry changes. "
                 "Undo the change, call mesh() to mesh this simulation from its "
                 "current state, or call reuse_mesh(source) again to take the "
                 "source's inputs back: every port gets the source's Port "

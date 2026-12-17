@@ -843,3 +843,41 @@ def test_preview_surface_matches_occ_volume_for_circle_and_ribbon(
     a, b, c = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
     preview_volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
     assert preview_volume == pytest.approx(occ_volume, rel=0.02)
+
+
+@pytest.mark.parametrize(
+    ("conductor_model", "group"),
+    [
+        ("surface_impedance", "wirebond_surfaces"),
+        ("solve_inside", "volumes"),
+    ],
+)
+def test_wirebond_conductivity_tracks_current_material(
+    tmp_path, conductor_model, group
+):
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(_pads_component())
+    sim.set_stack(_stack())
+    sim.set_airbox(margin_x=100, margin_y=100, z_above=200, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=80.0,
+        profile="jedec4",
+        conductor_model=conductor_model,
+    )
+    sim.mesh(refined_mesh_size=6, max_mesh_size=40)
+    sim.set_material("gold", material_type="conductor", conductivity=5.0e7)
+    config = json.loads(sim.write_config(validate_mesh=False).read_text())
+
+    if group == "wirebond_surfaces":
+        info = sim.mesh_groups["wirebond_surfaces"]["wirebond_0"]
+        entries = config["Boundaries"]["Conductivity"]
+    else:
+        info = sim.mesh_groups["volumes"]["wirebond_wirebond_0"]
+        entries = config["Domains"]["Materials"]
+    entry = next(
+        entry for entry in entries if info["phys_group"] in entry["Attributes"]
+    )
+    assert entry["Conductivity"] == pytest.approx(5.0e7)

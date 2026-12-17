@@ -803,6 +803,18 @@ def generate_palace_config(
             return _to_section_frame(props, section_axis)
         return props
 
+    def _wirebond_conductivity(info: dict[str, Any], name: str, message: str) -> float:
+        """Resolve a wirebond's conductivity from the current stack material."""
+        material = info.get("material")
+        if isinstance(material, str):
+            sigma = _lookup_material(material).get("conductivity")
+        else:
+            # Mesh groups from older trees carry the captured value only.
+            sigma = info.get("conductivity")
+        if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or sigma <= 0:
+            raise ValueError(message.format(name=name))
+        return float(sigma)
+
     materials: list[dict[str, object]] = []
     for volume_name, info in groups["volumes"].items():
         material_name = volume_name
@@ -829,14 +841,13 @@ def generate_palace_config(
             mat_entry["Permittivity"] = 1.0
             mat_entry["LossTan"] = 0.0
         elif is_wirebond:
-            sigma = info.get("conductivity")
-            if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
-                raise ValueError(
-                    f"Wirebond volume {info.get('name', volume_name)!r} has no "
-                    "conductivity; solve_inside needs a conductive material."
-                )
             mat_entry["Permittivity"] = 1.0
-            mat_entry["Conductivity"] = float(sigma)
+            mat_entry["Conductivity"] = _wirebond_conductivity(
+                info,
+                str(info.get("name", volume_name)),
+                "Wirebond volume {name!r} has no conductivity; solve_inside "
+                "needs a conductive material.",
+            )
         elif is_via:
             sigma = mat_props.get("conductivity", 0.0)
             mat_entry["Permittivity"] = 1.0
@@ -929,16 +940,16 @@ def generate_palace_config(
         if model == "pec":
             wirebond_pec_attrs.append(pg)
             continue
-        sigma = info.get("conductivity")
-        if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or sigma <= 0:
-            raise ValueError(
-                f"Wirebond {info.get('name', name)!r} has no conductivity for a "
-                "surface-impedance boundary. Set a conductive material or "
-                "conductor_model='pec'."
-            )
+        sigma = _wirebond_conductivity(
+            info,
+            str(info.get("name", name)),
+            "Wirebond {name!r} has no conductivity for a surface-impedance "
+            "boundary. Set a conductive material or "
+            "conductor_model='pec'.",
+        )
         # A solid wire is a thick-wall impedance boundary: omit Thickness so
         # Palace uses the skin-depth surface impedance instead of a thin sheet.
-        conductors.append({"Attributes": [pg], "Conductivity": float(sigma)})
+        conductors.append({"Attributes": [pg], "Conductivity": sigma})
 
     # Handle PEC surfaces (planar conductors + PEC blocks)
     pec_attrs: list[int] = [
