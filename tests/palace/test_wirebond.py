@@ -446,6 +446,22 @@ def test_electrostatic_wirebond_terminal_assignment(tmp_path):
     assert wire_pg in terminal_attrs[1]
     assert wire_pg not in terminal_attrs[2]
 
+    mesh = meshio.read(str(tmp_path / "palace.msh"))
+    tets = mesh.cells_dict["tetra"]
+    tet_faces = {
+        tuple(sorted((int(t[a]), int(t[b]), int(t[c]))))
+        for t in tets
+        for a, b, c in ((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))
+    }
+    triangles = mesh.cells_dict["triangle"]
+    triangle_groups = mesh.cell_data["gmsh:physical"][0]
+    wire_tag = int(mesh.field_data["wirebond_wirebond_0"][0])
+    wire_faces = triangles[triangle_groups == wire_tag]
+    assert len(wire_faces) > 0
+    assert all(
+        tuple(sorted(int(node) for node in face)) in tet_faces for face in wire_faces
+    )
+
 
 def test_driven_sim_add_wirebond_passes_to_mesh(tmp_path):
     component = _pads_component()

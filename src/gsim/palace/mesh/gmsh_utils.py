@@ -596,6 +596,7 @@ def run_boolean_pipeline(entities: list[Entity]) -> dict[str, int]:
             or entity.boundary_surface_name is None
         ):
             continue
+        volume_tags = {tag for dim, tag in entity.dimtags if dim == 3}
         boundary_faces: set[int] = set()
         for dt in entity.dimtags:
             if dt[0] != 3:
@@ -604,7 +605,18 @@ def run_boolean_pipeline(entities: list[Entity]) -> dict[str, int]:
                 [dt], combined=False, oriented=False, recursive=False
             )
             boundary_faces.update(int(btag) for bdim, btag in boundary if bdim == 2)
-        free_faces = sorted(boundary_faces - assigned_surfs)
+        # A cavity split by a dielectric interface shares faces between its
+        # fragments; only faces with one adjacent cavity volume are exterior.
+        exterior_faces = {
+            face
+            for face in boundary_faces
+            if len(
+                volume_tags
+                & {int(tag) for tag in gmsh.model.getAdjacencies(2, face)[0]}
+            )
+            == 1
+        }
+        free_faces = sorted(exterior_faces - assigned_surfs)
         if free_faces:
             gmsh.model.addPhysicalGroup(
                 2, free_faces, name=entity.boundary_surface_name
