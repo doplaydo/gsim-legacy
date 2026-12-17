@@ -444,6 +444,14 @@ def split_groups_by_net(
                     rebuilt.setdefault(f"{via}@{labels[k]}", []).append(tag)
         groups["via_boundary_surfaces"] = rebuilt
 
+    for info in groups.get("wirebond_surfaces", {}).values():
+        position = info.get("net_position")
+        if position is None:
+            continue
+        if 0 <= int(position) < len(net_groups):
+            net_groups[int(position)].append(int(info["phys_group"]))
+            info["net"] = labels[int(position)]
+
     groups["nets"] = [
         {
             "name": net.name,

@@ -166,6 +166,8 @@ from gsim.palace.models import (
     TwoTerminalPortConfig,
     ValidationResult,
     WavePortConfig,
+    WirebondAnchor,
+    WirebondConfig,
 )
 from gsim.palace.plane_section import plot_plane_section
 
@@ -316,6 +318,8 @@ __all__ = [
     "VectorFit",
     "VolumeFieldData",
     "WavePortConfig",
+    "WirebondAnchor",
+    "WirebondConfig",
     "activate_vector_component",
     "add_domain_energy_postprocessing",
     "align_gauge",

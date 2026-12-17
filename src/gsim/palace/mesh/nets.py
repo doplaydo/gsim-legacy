@@ -22,7 +22,7 @@ from shapely import Point, Polygon, STRtree
 from gsim.palace.mesh.geometry import get_layer_infos
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
 
     from gsim.common.stack import LayerStack
     from gsim.palace.mesh.geometry import GeometryData
@@ -236,7 +236,12 @@ def _connected(a, b, shape_a: Polygon, shape_b: Polygon) -> bool:
 
 
 def extract_nets(
-    geometry: GeometryData, stack: LayerStack, ports: Iterable = ()
+    geometry: GeometryData,
+    stack: LayerStack,
+    ports: Iterable = (),
+    wirebond_links: Sequence[
+        tuple[float, float, float, float, str | None, str | None]
+    ] = (),
 ) -> Nets:
     """Group the conductor and via shapes of a layout into electrical nets.
 
@@ -249,6 +254,9 @@ def extract_nets(
             cover its centre on layers with the GDS layer number of the port,
             whatever the datatype (pins are usually on another datatype than
             the metal).
+        wirebond_links: 3D wirebond endpoint links
+            ``(x1, y1, x2, y2, layer1, layer2)`` in um.  A wirebond joins the
+            nets at its two anchors into one electrical net.
 
     Returns:
         The nets, each shape on exactly one of them.
@@ -315,6 +323,21 @@ def extract_nets(
             )
         ):
             parent[find(i)] = find(j)
+
+    if wirebond_links:
+        for x1, y1, x2, y2, layer1, layer2 in wirebond_links:
+            hits: list[int] = []
+            for x, y, layer in ((x1, y1, layer1), (x2, y2, layer2)):
+                matched = tree.query(Point(x, y), predicate="intersects").tolist()
+                if layer is not None:
+                    matched = [i for i in matched if nodes[i][0] == layer]
+                hits.extend(matched)
+            if hits:
+                root = find(hits[0])
+                for i in hits[1:]:
+                    other = find(i)
+                    if other != root:
+                        parent[other] = root
 
     groups: dict[int, list[int]] = {}
     for i in range(len(nodes)):

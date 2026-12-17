@@ -27,12 +27,30 @@ _CORNER_TURN_THRESHOLD_DEG = 45.0
 class Entity:
     """A named geometric entity with priority (mesh_order) and tracked dimtags."""
 
-    def __init__(self, name: str, dim: int, mesh_order: int, tags: list[int]):
-        """Create an entity with name, dimension, priority and gmsh tags."""
+    def __init__(
+        self,
+        name: str,
+        dim: int,
+        mesh_order: int,
+        tags: list[int],
+        *,
+        volume_group: bool = True,
+        boundary_surface_name: str | None = None,
+    ):
+        """Create an entity with name, dimension, priority and gmsh tags.
+
+        ``volume_group=False`` keeps a volume out of the mesh material domains
+        while ``boundary_surface_name`` puts its exposed faces in a named
+        surface group (wirebond cavities).  ``boundary_surface_name`` faces
+        already claimed by a 2D entity, such as the pad under a wire foot, stay
+        with that entity.
+        """
         self.name = name
         self.dim = dim
         self.mesh_order = mesh_order
         self.dimtags = [(dim, t) for t in tags]
+        self.volume_group = volume_group
+        self.boundary_surface_name = boundary_surface_name
 
     def __repr__(self) -> str:
         """Return a developer-friendly string representation."""
@@ -538,7 +556,7 @@ def run_boolean_pipeline(entities: list[Entity]) -> dict[str, int]:
 
     # 1. Volume physical groups (dim=3)
     for entity in entities:
-        if entity.dim == 3 and entity.dimtags:
+        if entity.dim == 3 and entity.dimtags and entity.volume_group:
             tags = [t for d, t in entity.dimtags if d == 3]
             if tags:
                 gmsh.model.addPhysicalGroup(3, tags, name=entity.name)
@@ -568,6 +586,30 @@ def run_boolean_pipeline(entities: list[Entity]) -> dict[str, int]:
         if tags:
             gmsh.model.addPhysicalGroup(2, tags, name=entity.name)
             assigned_surfs.update(tags)
+
+    # 3b. Cavity boundary surfaces (e.g. wirebond skins).  Faces claimed by a
+    # 2D entity stay with it so the foot under a wire remains the pad surface.
+    for entity in entities:
+        if (
+            entity.dim != 3
+            or not entity.dimtags
+            or entity.boundary_surface_name is None
+        ):
+            continue
+        boundary_faces: set[int] = set()
+        for dt in entity.dimtags:
+            if dt[0] != 3:
+                continue
+            boundary = gmsh.model.getBoundary(
+                [dt], combined=False, oriented=False, recursive=False
+            )
+            boundary_faces.update(int(btag) for bdim, btag in boundary if bdim == 2)
+        free_faces = sorted(boundary_faces - assigned_surfs)
+        if free_faces:
+            gmsh.model.addPhysicalGroup(
+                2, free_faces, name=entity.boundary_surface_name
+            )
+            assigned_surfs.update(free_faces)
 
     # 4. Remaining surfaces labelled by sorted owner-name pair
     name_combo_to_surfs: dict[str, list[int]] = {}

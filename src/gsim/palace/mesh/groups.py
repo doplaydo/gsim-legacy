@@ -382,6 +382,21 @@ def assign_physical_groups(
         if via_boundary:
             groups["via_boundary_surfaces"] = via_boundary
 
+    # --- Wirebond cavity skins ---
+    for entity in entities:
+        surface_name = getattr(entity, "boundary_surface_name", None)
+        if entity.dim != 3 or surface_name is None:
+            continue
+        pg = pg_map.get(surface_name)
+        if pg is None:
+            continue
+        surf_tags = [int(tag) for tag in gmsh.model.getEntitiesForPhysicalGroup(2, pg)]
+        if surf_tags:
+            groups.setdefault("wirebond_surfaces", {})[surface_name] = {
+                "phys_group": pg,
+                "tags": surf_tags,
+            }
+
     # --- Boundary surfaces (outer faces labelled *__None by the pipeline) ---
     # Internal faces (a volume on both sides) must never be absorbing (#417).
     # ``pg_map`` is updated in place, so the list below only sees outer faces.

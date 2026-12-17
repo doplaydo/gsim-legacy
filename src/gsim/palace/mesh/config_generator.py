@@ -269,7 +269,7 @@ def _electrostatic_net_boundaries(
         used.update(attributes)
 
     every: set[int] = set()
-    for section in ("conductor_surfaces", "pec_surfaces"):
+    for section in ("conductor_surfaces", "pec_surfaces", "wirebond_surfaces"):
         every.update(info["phys_group"] for info in groups.get(section, {}).values())
     for pgs in groups.get("via_boundary_surfaces", {}).values():
         every.update(pgs)
@@ -801,8 +801,11 @@ def generate_palace_config(
         material_name = volume_name
         is_via = info.get("is_via", False)
         is_shaped_dielectric = info.get("is_shaped_dielectric", False)
+        is_wirebond = info.get("is_wirebond", False)
 
-        if is_via or is_shaped_dielectric:
+        if is_wirebond:
+            mat_props = {}
+        elif is_via or is_shaped_dielectric:
             layer = stack.layers.get(material_name)
             if layer is None:
                 # Native 2D material domains (e.g. sio2/sin) may not map to
@@ -818,6 +821,15 @@ def generate_palace_config(
         if volume_name in {"airbox", "air"}:
             mat_entry["Permittivity"] = 1.0
             mat_entry["LossTan"] = 0.0
+        elif is_wirebond:
+            sigma = info.get("conductivity")
+            if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
+                raise ValueError(
+                    f"Wirebond volume {info.get('name', volume_name)!r} has no "
+                    "conductivity; solve_inside needs a conductive material."
+                )
+            mat_entry["Permittivity"] = 1.0
+            mat_entry["Conductivity"] = float(sigma)
         elif is_via:
             sigma = mat_props.get("conductivity", 0.0)
             mat_entry["Permittivity"] = 1.0
@@ -903,10 +915,28 @@ def generate_palace_config(
             conductors.append(conductor)
             conductor_attrs.append(info["phys_group"])
 
+    wirebond_pec_attrs: list[int] = []
+    for name, info in groups.get("wirebond_surfaces", {}).items():
+        pg = int(info["phys_group"])
+        model = info.get("conductor_model", "surface_impedance")
+        if model == "pec":
+            wirebond_pec_attrs.append(pg)
+            continue
+        sigma = info.get("conductivity")
+        if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or sigma <= 0:
+            raise ValueError(
+                f"Wirebond {info.get('name', name)!r} has no conductivity for a "
+                "surface-impedance boundary. Set a conductive material or "
+                "conductor_model='pec'."
+            )
+        # A solid wire is a thick-wall impedance boundary: omit Thickness so
+        # Palace uses the skin-depth surface impedance instead of a thin sheet.
+        conductors.append({"Attributes": [pg], "Conductivity": float(sigma)})
+
     # Handle PEC surfaces (planar conductors + PEC blocks)
     pec_attrs: list[int] = [
         info["phys_group"] for info in groups.get("pec_surfaces", {}).values()
-    ]
+    ] + wirebond_pec_attrs
     boundaries: dict[str, Any]
     mode_rows: list[PortModeEntry] = []
 
@@ -939,6 +969,31 @@ def generate_palace_config(
         vias_on_terminal: set[str] = set()
 
         pec_surfaces = groups.get("pec_surfaces", {})
+        wirebond_surfaces = groups.get("wirebond_surfaces", {})
+        wirebond_terminal: dict[str, int] = {}
+        for wb_name, wb_info in wirebond_surfaces.items():
+            if wb_info.get("net"):
+                matches = [
+                    i
+                    for i, terminal in enumerate(terminals, start=1)
+                    if terminal.name == wb_info["net"]
+                ]
+            else:
+                layers = {wb_info.get("start_layer"), wb_info.get("end_layer")}
+                matches = [
+                    i
+                    for i, terminal in enumerate(terminals, start=1)
+                    if terminal.layer in layers
+                ]
+            if len(matches) == 1:
+                wirebond_terminal[wb_name] = matches[0]
+            elif len(matches) > 1:
+                logger.warning(
+                    "Wirebond '%s' matches several terminals by layer (%s); "
+                    "leaving it grounded. Set the wirebond net to one terminal name.",
+                    wb_name,
+                    ", ".join(terminal.name for terminal in terminals),
+                )
 
         for idx, terminal in enumerate(terminals, start=1):
             attrs: list[int] = []
@@ -950,6 +1005,10 @@ def generate_palace_config(
             # Planar (thin) conductor surfaces (keyed by layer name)
             if terminal.layer in pec_surfaces:
                 attrs.append(pec_surfaces[terminal.layer]["phys_group"])
+            # Wirebond skins assigned to this terminal
+            for wb_name, wb_info in wirebond_surfaces.items():
+                if wirebond_terminal.get(wb_name) == idx:
+                    attrs.append(wb_info["phys_group"])
             # Vias touching this terminal's layer
             for via_name, via_pgs in via_boundary.items():
                 if terminal.layer is not None and _via_touches(
@@ -976,6 +1035,9 @@ def generate_palace_config(
             pg = surf_info["phys_group"]
             if pg not in assigned_pgs:
                 ground_attrs.append(pg)
+        for wb_name, wb_info in wirebond_surfaces.items():
+            if wb_name not in wirebond_terminal:
+                ground_attrs.append(wb_info["phys_group"])
 
         # Vias that touch a non-terminal conductor -> tie to ground so they
         # don't float (Palace's solver has no current-flow through volumes).
