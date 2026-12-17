@@ -1125,8 +1125,11 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             material: Conductor material name.
             conductor_model: ``"auto"`` picks surface impedance when the wire
                 radius exceeds 8 skin depths at the lowest simulated frequency
-                and ``solve_inside`` otherwise.  ``"pec"`` makes a hollow
-                perfect-conductor boundary.
+                and ``solve_inside`` otherwise.  ``"auto"`` is resolved when
+                the mesh is built, from the driven ``fmin`` or the eigenmode
+                target; it does not follow a later ``set_driven()`` on its own,
+                so rebuild the mesh after changing the sweep.  ``"pec"`` makes
+                a hollow perfect-conductor boundary.
             embed_depth: Extra downward landing depth (um).
             stub_length: Vertical landing stub length (um).
             fillet_radius: Bend radius (um); must fit the loop segments.
@@ -1159,7 +1162,6 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             while f"wirebond_{index}" in used:
                 index += 1
             name = f"wirebond_{index}"
-        self._wirebonds = [wb for wb in self._wirebonds if wb.name != name]
 
         def _anchor(
             anchor: Any,
@@ -1253,6 +1255,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             mesh_size=mesh_size,
             net=net,
         )
+        self._wirebonds = [wb for wb in self._wirebonds if wb.name != name]
         self._wirebonds.append(config)
         return name
 

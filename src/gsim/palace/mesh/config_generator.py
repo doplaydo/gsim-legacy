@@ -22,6 +22,7 @@ from gsim.palace.mesh.metadata import (
     write_metadata,
 )
 from gsim.palace.mesh.quality import tetrahedron_distortion
+from gsim.palace.mesh.wirebond import lookup_conductivity
 from gsim.palace.models.solver import _ESTIMATOR_KEYS
 from gsim.palace.ports.config import PortType
 from gsim.palace.ports.modes import (
@@ -804,10 +805,10 @@ def generate_palace_config(
         return props
 
     def _wirebond_conductivity(info: dict[str, Any], name: str, message: str) -> float:
-        """Resolve a wirebond's conductivity from the current stack material."""
+        """Resolve a wirebond's conductivity from the stack or the material database."""
         material = info.get("material")
         if isinstance(material, str):
-            sigma = _lookup_material(material).get("conductivity")
+            sigma = lookup_conductivity(material, materials=stack_materials)
         else:
             # Mesh groups from older trees carry the captured value only.
             sigma = info.get("conductivity")

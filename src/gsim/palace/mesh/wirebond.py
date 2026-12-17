@@ -21,7 +21,7 @@ from gsim.palace.mesh.geometry import get_layer_infos
 from gsim.palace.models.wirebond import WirebondAnchor, WirebondConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from gsim.common.stack import LayerStack
 
@@ -338,13 +338,23 @@ def _resolve_anchor(
     return z, layer_name, thickness
 
 
-def _lookup_conductivity(material: str, stack: LayerStack) -> float | None:
-    """Return material conductivity from the stack or the built-in database."""
+def lookup_conductivity(
+    material: str,
+    stack: LayerStack | None = None,
+    *,
+    materials: Mapping[str, object] | None = None,
+) -> float | None:
+    """Return material conductivity from stack materials or the built-in database.
+
+    ``materials`` overrides the stack material mapping when the caller already
+    holds a resolved mapping (for example, frequency-resolved stack materials).
+    """
     if material.lower() == "pec":
         return None
+    source = materials if materials is not None else (stack.materials if stack else {})
     entry = None
-    for name, props in (stack.materials or {}).items():
-        if name.lower() == material.lower():
+    for name, props in (source or {}).items():
+        if str(name).lower() == material.lower():
             entry = props
             break
     sigma: object = None
@@ -596,7 +606,7 @@ def resolve_wirebond(
             f"{feasible:g} um. Increase height or use a longer stub."
         )
 
-    conductivity = _lookup_conductivity(config.material, stack)
+    conductivity = lookup_conductivity(config.material, stack)
     requested_model = config.conductor_model
     model: Literal["pec", "surface_impedance", "solve_inside"]
     if requested_model == "auto":
@@ -1112,6 +1122,7 @@ def add_wirebond_occ(kernel, resolved: ResolvedWirebond) -> list[int]:
 __all__ = [
     "ResolvedWirebond",
     "add_wirebond_occ",
+    "lookup_conductivity",
     "resolve_wirebond",
     "resolve_wirebonds",
     "skin_depth_um",

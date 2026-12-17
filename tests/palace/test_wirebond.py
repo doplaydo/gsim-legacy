@@ -273,6 +273,21 @@ def test_pec_and_electrostatic_models():
         )
 
 
+def test_failed_wirebond_readd_keeps_existing():
+    sim = DrivenSim()
+    sim.set_geometry(_pads_component())
+    sim.set_stack(_stack())
+    sim.add_wirebond("p1", "p2", height=80.0, profile="jedec4", name="bond")
+    with pytest.raises(ValueError):
+        sim.add_wirebond("p1", "p2", height=0.0, profile="jedec4", name="bond")
+    assert [wb.name for wb in sim._wirebonds] == ["bond"]
+    assert sim._wirebonds[0].height == 80.0
+
+    sim.add_wirebond("p1", "p2", height=90.0, profile="jedec4", name="bond")
+    assert [wb.name for wb in sim._wirebonds] == ["bond"]
+    assert sim._wirebonds[0].height == 90.0
+
+
 def test_anchor_height_from_port_and_layer():
     component = _pads_component()
     sim = DrivenSim()
@@ -881,3 +896,37 @@ def test_wirebond_conductivity_tracks_current_material(
         entry for entry in entries if info["phys_group"] in entry["Attributes"]
     )
     assert entry["Conductivity"] == pytest.approx(5.0e7)
+
+
+@pytest.mark.parametrize("conductor_model", ["surface_impedance", "solve_inside"])
+def test_wirebond_conductivity_falls_back_to_builtin_material(
+    tmp_path, conductor_model
+):
+    stack = _stack()
+    del stack.materials["gold"]
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(_pads_component())
+    sim.set_stack(stack)
+    sim.set_airbox(margin_x=100, margin_y=100, z_above=200, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=80.0,
+        profile="jedec4",
+        conductor_model=conductor_model,
+    )
+    assert sim.validate_config().valid
+    sim.mesh(refined_mesh_size=6, max_mesh_size=40)
+    config = json.loads(sim.write_config(validate_mesh=False).read_text())
+
+    if conductor_model == "surface_impedance":
+        info = sim.mesh_groups["wirebond_surfaces"]["wirebond_0"]
+        entries = config["Boundaries"]["Conductivity"]
+    else:
+        info = sim.mesh_groups["volumes"]["wirebond_wirebond_0"]
+        entries = config["Domains"]["Materials"]
+    entry = next(
+        entry for entry in entries if info["phys_group"] in entry["Attributes"]
+    )
+    assert entry["Conductivity"] == pytest.approx(4.1e7)
