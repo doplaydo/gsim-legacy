@@ -605,6 +605,20 @@ class SParams:
             cols[f"S_{to_p}_{from_p}_deg"] = sp.deg
         return pd.DataFrame(cols)
 
+    def _s_matrix_hz(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the frequencies [Hz] and the dense complex S in (f, i, j) order."""
+        n = len(self._port_names)
+        f_hz = self._freq * 1e9
+        S = np.zeros((len(f_hz), n, n), dtype=complex)
+        for i, pi in enumerate(self._port_names):
+            for j, pj in enumerate(self._port_names):
+                if (pi, pj) in self._data:
+                    S[:, i, j] = self._data[(pi, pj)].complex
+                elif (pj, pi) in self._data:
+                    # assume reciprocity: S_ij = S_ji
+                    S[:, i, j] = self._data[(pj, pi)].complex
+        return f_hz, S
+
     def to_skrf(self, z0: float | None = None):
         """Convert to a scikit-rf Network object.
 
@@ -616,23 +630,48 @@ class SParams:
             skrf.Network with frequency in Hz and S-parameters in (f, i, j)
             order; port names and reference impedance are preserved.
         """
-        import numpy as np
         import skrf as rf
 
         z0 = float(z0) if z0 is not None else self.z0
-        n = len(self._port_names)
-        f_hz = self._freq * 1e9
-        S = np.zeros((len(f_hz), n, n), dtype=complex)
-        for i, pi in enumerate(self._port_names):
-            for j, pj in enumerate(self._port_names):
-                if (pi, pj) in self._data:
-                    S[:, i, j] = self._data[(pi, pj)].complex
-                elif (pj, pi) in self._data:
-                    # assume reciprocity: S_ij = S_ji
-                    S[:, i, j] = self._data[(pj, pi)].complex
+        f_hz, S = self._s_matrix_hz()
         network = rf.Network(f=f_hz, s=S, z0=z0, f_unit="Hz")
         network.port_names = list(self._port_names)
         return network
+
+    def to_sax(self):
+        """Convert to a SAX model.
+
+        The model interpolates the real and imaginary parts of the Palace sweep
+        at the ``frequency`` [Hz] it is called with, so it can go into the
+        ``models`` of ``sax.circuit``. Outside the sweep it keeps the value of
+        the nearest end. JAX works in single precision unless
+        ``jax_enable_x64`` is set. Needs ``jax``.
+
+        Returns:
+            A callable ``model(*, frequency=...)`` that returns a dictionary
+            keyed by ``(out_port, in_port)``.
+
+        Example:
+            >>> sax.circuit(netlist=netlist, models={"palace": sparams.to_sax()})
+        """
+        import jax.numpy as jnp
+
+        f_hz, S = self._s_matrix_hz()
+        frequencies = jnp.asarray(f_hz)
+        scattering = jnp.asarray(S)
+        names = tuple(self._port_names)
+
+        def model(*, frequency=frequencies[0]):
+            return {
+                (out_port, in_port): jnp.interp(
+                    frequency, frequencies, scattering[:, i, j].real
+                )
+                + 1j * jnp.interp(frequency, frequencies, scattering[:, i, j].imag)
+                for i, out_port in enumerate(names)
+                for j, in_port in enumerate(names)
+            }
+
+        return model
 
     def write_touchstone(
         self,
