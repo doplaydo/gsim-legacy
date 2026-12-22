@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,22 @@ class CloudWorkflowMixin(CloudJobMixin):
 
     _dry_run: bool = False
 
+    @contextmanager
+    def _submit_as(self, dry_run: bool) -> Generator[None]:
+        """Submit in one mode and keep that mode only if a new job was recorded.
+
+        When the inputs cannot be written or uploaded, ``_job_id`` still names
+        the previous job, whose results must be read in its own mode.
+        """
+        mode, job_id = self._dry_run, self._job_id
+        self._dry_run = dry_run
+        try:
+            yield
+        except BaseException:
+            if self._job_id == job_id:
+                self._dry_run = mode
+            raise
+
     def upload(self, *, verbose: bool = True, dry_run: bool = False) -> str:
         """Upload inputs for a full simulation or source-mode preview.
 
@@ -28,8 +46,8 @@ class CloudWorkflowMixin(CloudJobMixin):
         Returns:
             The ``job_id`` of the uploaded job.
         """
-        self._dry_run = dry_run
-        return super().upload(verbose=verbose)
+        with self._submit_as(dry_run):
+            return super().upload(verbose=verbose)
 
     def run(
         self,
@@ -59,14 +77,14 @@ class CloudWorkflowMixin(CloudJobMixin):
             RuntimeError: If ``dry_run`` is true and the cloud solver returns a
                 result that did time stepping.
         """
-        self._dry_run = dry_run
-        return super().run(
-            parent_dir,
-            verbose=verbose,
-            wait=wait,
-            check_cache=check_cache,
-            poll_interval=poll_interval,
-        )
+        with self._submit_as(dry_run):
+            return super().run(
+                parent_dir,
+                verbose=verbose,
+                wait=wait,
+                check_cache=check_cache,
+                poll_interval=poll_interval,
+            )
 
     def wait_for_results(
         self,

@@ -139,3 +139,27 @@ def test_dry_run_failed_upload_retains_shared_staging_cleanup(monkeypatch):
         simulation.upload(dry_run=True, verbose=False)
     assert len(staging) == 1
     assert not staging[0].exists()
+
+
+def test_failed_dry_run_keeps_the_mode_of_the_previous_job(monkeypatch):
+    """The results of an earlier full run stay readable after a failed upload."""
+    simulation = fdtd.Simulation()
+    simulation._job_id = "full"
+    full = SimpleNamespace(dry_run=False)
+
+    def upload(*_args, **_kwargs):
+        raise RuntimeError("upload unavailable")
+
+    def write(directory, **_kwargs):
+        (directory / "config.json").write_text("{}")
+
+    monkeypatch.setattr(simulation, "write", write)
+    monkeypatch.setattr(gcloud, "estimate_runtime_seconds", lambda *_args: 0)
+    monkeypatch.setattr(gcloud, "upload", upload)
+    monkeypatch.setattr(gcloud, "wait_for_results", lambda *_args, **_kwargs: full)
+    with pytest.raises(RuntimeError, match="upload unavailable"):
+        simulation.upload(dry_run=True, verbose=False)
+    assert simulation.wait_for_results(verbose="quiet") is full
+    with pytest.raises(RuntimeError, match="upload unavailable"):
+        simulation.run(dry_run=True, verbose="quiet")
+    assert simulation.wait_for_results(verbose="quiet") is full

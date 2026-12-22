@@ -1,4 +1,4 @@
-"""Inspection of the power-normalized port mode injected by ZAP."""
+"""Inspection of the power-normalized port mode injected by GDSFactory FDTD."""
 
 from __future__ import annotations
 
