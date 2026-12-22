@@ -31,10 +31,12 @@ from gsim.fdtd.config import (
 )
 from gsim.fdtd.mesh import background_bounds_nm
 from gsim.fdtd.models import FDTDConfigError, MeshManifest
+from gsim.fdtd.monitor_bounds import monitor_region_nm
 
 if TYPE_CHECKING:
     from gsim.common.pdk import ResolvedPassivePcell
     from gsim.fdtd.api import Domain, Materials, Monitors, Solver, SourceType
+    from gsim.fdtd.mode_selection import ModeSelection
 
 
 def _scale_vector(vector: Vector3, factor: float) -> Vector3:
@@ -66,11 +68,20 @@ class RuntimeConfigMixin:
     """Serialize sources, monitors, and solver controls for GDSFactory FDTD."""
 
     source: SourceType
-    resolved: ResolvedPassivePcell
     materials: Materials
     monitors: Monitors
     domain: Domain
     solver: Solver
+
+    @property
+    def resolved(self) -> ResolvedPassivePcell:
+        """Return canonical geometry supplied by the concrete simulation."""
+        raise NotImplementedError
+
+    @property
+    def _background_material_name(self) -> str:
+        """Return the canonical background supplied by the concrete simulation."""
+        raise NotImplementedError
 
     def _background_bounds_nm(
         self,
@@ -78,21 +89,25 @@ class RuntimeConfigMixin:
         """Return the resolved automatic or explicitly bounded domain."""
         return background_bounds_nm(
             self.resolved,
-            self.materials.background,
-            self.domain.padding_um,
+            self._background_material_name,
+            self.domain.padding,
+            padding_x=self.domain.padding_x,
+            padding_y=self.domain.padding_y,
+            padding_z=self.domain.padding_z,
             x_bounds=self.domain.x_bounds,
             y_bounds=self.domain.y_bounds,
-            z_bounds=self.domain.z_bounds,
+            z_bounds=self.domain.explicit_z_bounds,
+            clip_geometry=self.domain.clip_geometry,
         )
 
     def _validate_explicit_domain_contents(self) -> None:
-        """Require public sources and monitors to fit explicit axis bounds."""
-        explicit_bounds = (
+        """Require source regions and fiber foci to fit selected axis bounds."""
+        bounded_axes = (
             self.domain.x_bounds,
             self.domain.y_bounds,
-            self.domain.z_bounds,
+            self.domain.explicit_z_bounds or self.resolved.port_z_bounds,
         )
-        if all(bounds is None for bounds in explicit_bounds):
+        if all(bounds is None for bounds in bounded_axes):
             return
         domain_bounds_nm = self._background_bounds_nm()
         regions: list[
@@ -131,16 +146,6 @@ class RuntimeConfigMixin:
             )
 
         for monitor in self.monitors:
-            center = _scale_vector(monitor.center_um, 1000)
-            half_size = _scale_vector(monitor.size_um, 500)
-            lower, upper = _vector_bounds(center, half_size)
-            regions.append(
-                (
-                    f"Monitor {monitor.name!r}",
-                    lower,
-                    upper,
-                )
-            )
             if monitor.fiber_mode is not None:
                 focal_point = _scale_vector(monitor.fiber_mode.focal_point_um, 1000)
                 regions.append(
@@ -149,7 +154,7 @@ class RuntimeConfigMixin:
 
         for label, region_min, region_max in regions:
             for axis, (axis_name, requested_bounds) in enumerate(
-                zip(("x", "y", "z"), explicit_bounds, strict=True)
+                zip(("x", "y", "z"), bounded_axes, strict=True)
             ):
                 if requested_bounds is None:
                     continue
@@ -161,6 +166,12 @@ class RuntimeConfigMixin:
                         f"{label} {axis_name}-extent {extent_um} exceeds "
                         f"domain.{axis_name}_bounds {requested_bounds}."
                     )
+
+    def _validate_monitor_regions(self) -> None:
+        """Reject unusable plane monitors before generating any mesh artifacts."""
+        bounds = self._background_bounds_nm()
+        for monitor in self.monitors:
+            monitor_region_nm(monitor, bounds, warn=False)
 
     def _selected_port_name(self) -> str:
         """Validate and return the explicitly selected source port."""
@@ -195,6 +206,28 @@ class RuntimeConfigMixin:
             round(vector[2], 12),
         )
 
+    def _output_port_modes(self) -> dict[str, ModeSelection]:
+        """Validate and return the per-port receiver modes of any source.
+
+        A port source that is guided, a vertical port (Gaussian beam), a Gaussian
+        beam or a dipole can all be read in a chosen mode at a guided output port.
+        """
+        port_modes = getattr(self.source, "port_modes", None)
+        if not port_modes:
+            return {}
+        for name in port_modes:
+            port = self.resolved.ports.get(name)
+            if port is None:
+                raise FDTDConfigError(
+                    f"port_modes port {name!r} is not present on the component."
+                )
+            if port.is_vertical:
+                raise FDTDConfigError(
+                    f"port_modes port {name!r} is vertical; "
+                    "an output mode requires a guided PDK port."
+                )
+        return dict(port_modes)
+
     def _vertical_port_configs(
         self, material_snapshots: Mapping[str, MaterialSnapshot]
     ) -> dict[str, tuple[GaussianBeamConfig, PlaneMonitorConfig]]:
@@ -206,13 +239,19 @@ class RuntimeConfigMixin:
         }
         if not vertical_ports:
             return {}
+        if vertical_ports.keys() & {monitor.name for monitor in self.monitors}:
+            raise FDTDConfigError(
+                "Explicit monitor names cannot shadow vertical ports."
+            )
         bounds = self._background_bounds_nm()
-        background_index = material_snapshots[
-            self.materials.background
-        ].refractive_index
+        background_index = (
+            self.source.vertical_refractive_index
+            or material_snapshots[self._background_material_name].refractive_index
+        )
         outward_sign = 1 if self.source.vertical_axis == "+z" else -1
         aperture_z_nm = bounds[5] if outward_sign > 0 else bounds[2]
         device_z_nm = self.resolved.bounds[1 if outward_sign > 0 else 0][2] * 1000
+        device_z_nm = min(max(device_z_nm, bounds[2]), bounds[5])
         monitor_heatmap = self.source.vertical_monitor_heatmap
         heatmap_config = (
             HeatmapConfig(
@@ -249,7 +288,7 @@ class RuntimeConfigMixin:
             ):
                 raise FDTDConfigError(
                     f"Vertical port {name!r} aperture exceeds the background domain; "
-                    "increase domain.padding_um or reduce its aperture width."
+                    "increase domain.padding_x/padding_y or reduce its aperture width."
                 )
             polarization = self._vertical_polarization(port)
             focal_point = (center_x_nm, center_y_nm, device_z_nm)
@@ -298,7 +337,10 @@ class RuntimeConfigMixin:
         derived_monitors = [monitor for _, monitor in vertical_configs.values()]
         if isinstance(source, PortSource):
             selected_port = self._selected_port_name()
-            if self.resolved.ports[selected_port].is_vertical:
+            resolved_port = self.resolved.ports[selected_port]
+            if resolved_port.is_vertical:
+                if source.mode is not None:
+                    raise FDTDConfigError("Mode selection requires a guided PDK port.")
                 excitation = ExcitationConfig(
                     type="gaussian_beam",
                     gaussian_beam=vertical_configs[selected_port][0],
@@ -306,7 +348,10 @@ class RuntimeConfigMixin:
                 )
             else:
                 excitation = ExcitationConfig(
-                    type="eigenmode", default_port=selected_port, **common
+                    type="eigenmode",
+                    default_port=selected_port,
+                    mode=source.mode,
+                    **common,
                 )
         elif isinstance(source, DipoleSource):
             excitation = ExcitationConfig(
@@ -338,11 +383,6 @@ class RuntimeConfigMixin:
             self._plane_monitor_config(monitor, material_snapshots)
             for monitor in self.monitors
         ]
-        names = [monitor.name for monitor in [*derived_monitors, *public_monitors]]
-        if len(names) != len(set(names)):
-            raise FDTDConfigError(
-                "Explicit monitor names cannot shadow vertical ports."
-            )
         return excitation, [*derived_monitors, *public_monitors]
 
     def _explicit_gaussian_beam(
@@ -363,7 +403,7 @@ class RuntimeConfigMixin:
             focal_point=_scale_vector(source.focal_point_um, 1000),
             waist_radius=source.waist_radius_um * 1000,
             refractive_index=source.refractive_index
-            or material_snapshots[self.materials.background].refractive_index,
+            or material_snapshots[self._background_material_name].refractive_index,
         )
 
     def _plane_monitor_config(
@@ -372,9 +412,9 @@ class RuntimeConfigMixin:
         material_snapshots: Mapping[str, MaterialSnapshot],
     ) -> PlaneMonitorConfig:
         """Translate one public plane-monitor definition."""
-        center_nm = _scale_vector(monitor.center_um, 1000)
-        half_size_nm = _scale_vector(monitor.size_um, 500)
-        region_min, region_max = _vector_bounds(center_nm, half_size_nm)
+        region_min, region_max = monitor_region_nm(
+            monitor, self._background_bounds_nm()
+        )
         fiber_mode = self._fiber_mode_config(monitor.fiber_mode, material_snapshots)
         return PlaneMonitorConfig(
             name=monitor.name,
@@ -398,6 +438,7 @@ class RuntimeConfigMixin:
                 else None
             ),
             fiber_mode=fiber_mode,
+            fields=monitor.fields.to_config() if monitor.fields is not None else None,
         )
 
     def _fiber_mode_config(
@@ -414,7 +455,7 @@ class RuntimeConfigMixin:
             focal_point=_scale_vector(fiber_mode.focal_point_um, 1000),
             waist_radius=fiber_mode.waist_radius_um * 1000,
             refractive_index=fiber_mode.refractive_index
-            or material_snapshots[self.materials.background].refractive_index,
+            or material_snapshots[self._background_material_name].refractive_index,
         )
 
     def _config(
@@ -424,11 +465,12 @@ class RuntimeConfigMixin:
     ) -> FDTDConfig:
         """Build and cross-validate the runtime configuration."""
         excitation, monitors = self._runtime_excitation(material_snapshots)
+        port_modes = self._output_port_modes()
         try:
             return build_fdtd_config(
                 manifest,
                 material_snapshots,
-                background_material=self.materials.background,
+                background_material=self._background_material_name,
                 center_wavelength_nm=self.source.wavelength_um * 1000,
                 wavelength_halfspan_nm=self.source.wavelength_halfspan_um * 1000,
                 num_wavelengths=self.source.num_wavelengths,
@@ -440,6 +482,8 @@ class RuntimeConfigMixin:
                 max_wall_seconds=self.solver.max_wall_seconds,
                 excitation=excitation,
                 monitors=monitors,
+                dispersion=self.materials.dispersion,
+                port_modes=port_modes,
             )
         except ValidationError as error:
             raise FDTDConfigError(

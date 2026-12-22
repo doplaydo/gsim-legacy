@@ -1,4 +1,4 @@
-"""PDK RF cards must survive extraction, YAML, and Palace config generation."""
+"""PDK RF cards and set_material overrides reach the Palace config."""
 
 import json
 from types import SimpleNamespace
@@ -8,15 +8,16 @@ from gdsfactory.technology import LayerLevel
 from gdsfactory.technology import LayerStack as GfLayerStack
 from pdk_schema import MaterialCard, Permittivity, Provenance, Regime, ScalarValue
 
-from gsim.common.materials.rf import resolve_rf_material_card
 from gsim.common.stack import extract_from_pdk, load_stack_yaml
+from gsim.common.stack.rf_materials import constant_rf_properties
 from gsim.palace import DrivenSim
+from gsim.palace.base import _resolve_layer_stack
 from gsim.palace.materials import resolve_palace_materials_at_frequency
 from gsim.palace.mesh.config_generator import generate_palace_config
-from gsim.palace.models import DrivenConfig
+from gsim.palace.models import DrivenConfig, MaterialConfig
 
 
-def _card(name, *, sigma=None, eps=None, eps_imag=None):
+def _card(name, *, sigma=None, eps=None, eps_imag=None, sigma_diagonal=None):
     model = (
         None
         if eps is None
@@ -47,7 +48,7 @@ def _card(name, *, sigma=None, eps=None, eps_imag=None):
                 info={},
             ),
             permittivity=model,
-            conductivity=ScalarValue(value=sigma, unit="S/m")
+            conductivity=_conductivity(sigma, sigma_diagonal)
             if model is None
             else None,
             permeability=None,
@@ -57,12 +58,19 @@ def _card(name, *, sigma=None, eps=None, eps_imag=None):
     )
 
 
-def _pdk(eps=5.0):
+def _conductivity(sigma, sigma_diagonal):
+    """A scalar conductivity, or a diagonal one when three values are given."""
+    if sigma_diagonal is not None:
+        return [ScalarValue(value=v, unit="S/m") for v in sigma_diagonal]
+    return ScalarValue(value=sigma, unit="S/m")
+
+
+def _pdk(eps=5.0, via_diagonal=None):
     return SimpleNamespace(
         name="test-pdk",
         material_cards={
             "metal": _card("metal", sigma=21.64e6),
-            "via": _card("via", sigma=1.66e6),
+            "via": _card("via", sigma=1.66e6, sigma_diagonal=via_diagonal),
             # Deliberately overlaps the legacy database; PDK must win.
             "sio2": _card("sio2", eps=eps),
             "silicon": _card("silicon", eps=11.9, sigma=2),
@@ -94,26 +102,8 @@ def test_pdk_card_precedence_and_isolation():
     assert resolved["metal"]["conductivity"] == 21.64e6
 
 
-def test_dual_regime_card_keeps_its_optical_model():
-    from scipy.constants import c
-
-    from gsim.common.materials.sio2_malitson import SIO2_MALITSON
-
+def test_yaml_round_trip_keeps_dispersion_models_next_to_cards(tmp_path):
     pdk = _pdk()
-    pdk.material_cards["sio2"].optical = SIO2_MALITSON.optical
-    stack = extract_from_pdk(pdk)
-    optical = resolve_palace_materials_at_frequency(stack.materials, c / 1.55e-6)
-    rf = resolve_palace_materials_at_frequency(stack.materials, 50e9)
-    assert optical["sio2"]["permittivity"] == pytest.approx(2.0852, abs=0.001)
-    assert rf["sio2"]["permittivity"] == 5
-
-
-def test_module_cards_and_yaml_preserve_provenance(tmp_path):
-    pdk = _pdk()
-    pdk.material_cards["metal"].info = {
-        "composition": "Ti/TiN/AlCu/Ti/TiN",
-        "composition_source_url": "https://doi.org/10.1109/TCPMT.2022.3172502",
-    }
     # Real PDKs mix RF cards with legacy models containing validity tuples.
     pdk.layer_stack.layers["nitride"] = LayerLevel(
         layer=(998, 0), zmin=2, thickness=0.4, material="sin"
@@ -124,9 +114,6 @@ def test_module_cards_and_yaml_preserve_provenance(tmp_path):
     stack.to_yaml(path)
     restored = load_stack_yaml(path)
     assert restored.materials == stack.materials
-    assert restored.materials["metal"]["material_card"]["info"] == (
-        pdk.material_cards["metal"].info
-    )
     assert restored.materials["sin"]["dispersion_models"]
     assert (
         resolve_palace_materials_at_frequency(restored.materials, 50e9)["sio2"][
@@ -136,29 +123,12 @@ def test_module_cards_and_yaml_preserve_provenance(tmp_path):
     )
 
 
-@pytest.mark.parametrize("prebuilt", [True, False])
-def test_explicit_material_override_wins(prebuilt, monkeypatch):
-    sim = DrivenSim()
-    stack = extract_from_pdk(_pdk())
-    if prebuilt:
-        sim.set_stack(stack)
-    else:
-        monkeypatch.setattr("gdsfactory.get_active_pdk", _pdk)
-        sim.set_stack()
-    sim.set_material("sio2", permittivity=8.0)
-    resolved = resolve_palace_materials_at_frequency(
-        sim._resolve_stack().materials, 50e9
-    )
-    assert resolved["sio2"]["permittivity"] == 8
-    assert "material_card" not in resolved["sio2"]
-
-
-@pytest.mark.parametrize("simulation_type", ["driven", "electrostatic", "eigenmode"])
-def test_palace_config_uses_cards_for_domains_and_surfaces(tmp_path, simulation_type):
-    stack = extract_from_pdk(_pdk(), include_substrate=True)
+def _config_materials(stack, tmp_path, *, simulation_type="driven", volumes=None):
+    """Write a Palace config for a stack; return its domains and surfaces."""
     path = generate_palace_config(
         groups={
-            "volumes": {
+            "volumes": volumes
+            or {
                 "via1": {"phys_group": 10, "is_via": True},
                 "sio2": {"phys_group": 11},
                 "silicon": {"phys_group": 12},
@@ -182,28 +152,118 @@ def test_palace_config_uses_cards_for_domains_and_surfaces(tmp_path, simulation_
     )
     config = json.loads(path.read_text())
     materials = {m["Attributes"][0]: m for m in config["Domains"]["Materials"]}
+    return materials, config["Boundaries"].get("Conductivity")
+
+
+def _sim_stack(prebuilt, monkeypatch, overrides):
+    """The stack a sim resolves, with ``overrides`` set through set_material."""
+    sim = DrivenSim()
+    if prebuilt:
+        sim.set_stack(extract_from_pdk(_pdk(4.1), include_substrate=True))
+    else:
+        monkeypatch.setattr("gdsfactory.get_active_pdk", lambda: _pdk(4.1))
+        sim.set_stack(include_substrate=True)
+    for name, fields in overrides:
+        sim.set_material(name, **fields)
+    return sim, sim._resolve_stack()
+
+
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_explicit_material_override_wins(prebuilt, monkeypatch, tmp_path):
+    _, stack = _sim_stack(prebuilt, monkeypatch, [("sio2", {"permittivity": 8.0})])
+    resolved = resolve_palace_materials_at_frequency(stack.materials, 50e9)
+    assert resolved["sio2"]["permittivity"] == 8
+    materials, _ = _config_materials(stack, tmp_path)
+    assert materials[11]["Permittivity"] == 8
+    assert materials[12]["Permittivity"] == 11.9
+
+
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_loss_override_keeps_the_card_permittivity(prebuilt, monkeypatch, tmp_path):
+    _, stack = _sim_stack(prebuilt, monkeypatch, [("sio2", {"loss_tangent": 0.01})])
+    materials, _ = _config_materials(stack, tmp_path)
+    assert materials[11]["Permittivity"] == 4.1
+    assert materials[11]["LossTan"] == 0.01
+
+
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_permittivity_override_keeps_the_card_conductivity(
+    prebuilt, monkeypatch, tmp_path
+):
+    _, stack = _sim_stack(prebuilt, monkeypatch, [("silicon", {"permittivity": 12.5})])
+    materials, _ = _config_materials(stack, tmp_path)
+    assert materials[12]["Permittivity"] == 12.5
+    assert materials[12]["Conductivity"] == 2
+    assert materials[11]["Permittivity"] == 4.1
+
+
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_a_loss_override_replaces_the_other_loss(prebuilt, monkeypatch, tmp_path):
+    """Palace takes a conductivity or a loss tangent per material, not both."""
+    _, stack = _sim_stack(
+        prebuilt,
+        monkeypatch,
+        [("silicon", {"loss_tangent": 0.01}), ("sio2", {"conductivity": 5.0})],
+    )
+    assert "conductivity" not in stack.materials["silicon"]
+    assert "loss_tangent" not in stack.materials["sio2"]
+    materials, _ = _config_materials(stack, tmp_path)
+    assert materials[12]["LossTan"] == 0.01
+    assert "Conductivity" not in materials[12]
+    assert materials[11]["Conductivity"] == 5.0
+    assert "LossTan" not in materials[11]
+
+
+def test_a_new_override_does_not_build_on_the_last_one(monkeypatch, tmp_path):
+    """A prebuilt stack is reused in place; the old override must not leak."""
+    sim, stack = _sim_stack(True, monkeypatch, [("sio2", {"permittivity": 8.0})])
+    assert stack.materials["sio2"]["permittivity"] == 8
+    sim.set_material("sio2", loss_tangent=0.01)
+    stack = sim._resolve_stack()
+    materials, _ = _config_materials(stack, tmp_path)
+    assert materials[11]["Permittivity"] == 4.1
+    assert materials[11]["LossTan"] == 0.01
+    # Resolving again with the same override changes nothing.
+    assert sim._resolve_stack().materials == stack.materials
+
+
+def test_permittivity_override_replaces_dispersion_models(tmp_path):
+    pdk = _pdk()
+    pdk.layer_stack.layers["nitride"] = LayerLevel(
+        layer=(998, 0), zmin=2, thickness=0.4, material="sin"
+    )
+    stack = extract_from_pdk(pdk)
+    assert stack.materials["sin"]["dispersion_models"]
+    _resolve_layer_stack(
+        stack,
+        {"_prebuilt": True},
+        {"sin": MaterialConfig.dielectric(permittivity=4.0)},
+    )
+    assert "dispersion_models" not in stack.materials["sin"]
+    materials, _ = _config_materials(
+        stack, tmp_path, volumes={"sin": {"phys_group": 13}}
+    )
+    assert materials[13]["Permittivity"] == 4.0
+
+
+@pytest.mark.parametrize("simulation_type", ["driven", "electrostatic", "eigenmode"])
+def test_palace_config_uses_cards_for_domains_and_surfaces(tmp_path, simulation_type):
+    stack = extract_from_pdk(_pdk(), include_substrate=True)
+    materials, surfaces = _config_materials(
+        stack, tmp_path, simulation_type=simulation_type
+    )
     assert materials[10]["Conductivity"] == 1.66e6
     assert materials[11]["Permittivity"] == 5
     assert materials[12]["Permittivity"] == 11.9
     assert materials[12]["Conductivity"] == 2
     if simulation_type != "electrostatic":
-        assert config["Boundaries"]["Conductivity"][0]["Conductivity"] == 21.64e6
+        assert surfaces[0]["Conductivity"] == 21.64e6
 
 
 def test_complex_permittivity_loss_conversion():
-    props = resolve_rf_material_card(_card("dielectric", eps=4, eps_imag=0.08))
-    assert props["loss_tangent"] == pytest.approx(0.02)
-
-
-def test_combined_loss_channels_are_not_silently_dropped():
-    with pytest.raises(ValueError, match="simultaneous RF conductivity"):
-        resolve_rf_material_card(_card("lossy", eps=4, eps_imag=0.08, sigma=2))
-
-
-@pytest.mark.parametrize("sigma", [-1.0, float("nan"), float("inf")])
-def test_invalid_conductivity_fails_loudly(sigma):
-    with pytest.raises(ValueError, match="finite and nonnegative"):
-        resolve_rf_material_card(_card("bad", sigma=sigma))
+    properties = constant_rf_properties(_card("dielectric", eps=4, eps_imag=0.08))
+    assert properties is not None
+    assert properties["loss_tangent"] == pytest.approx(0.02)
 
 
 def test_unsupported_rf_model_fails_instead_of_using_legacy_database():
@@ -212,19 +272,41 @@ def test_unsupported_rf_model_fails_instead_of_using_legacy_database():
     pdk = _pdk()
     assert SIO2_MALITSON.optical is not None
     pdk.material_cards["sio2"].rf.permittivity = SIO2_MALITSON.optical.permittivity
-    with pytest.raises(TypeError, match="unsupported RF model"):
+    with pytest.raises(ValueError, match="'sio2'"):
         extract_from_pdk(pdk)
 
 
-def test_diagonal_permittivity_and_conductivity():
-    card = _card("anisotropic", eps=4)
+def test_diagonal_conductivity_card_is_refused_by_name():
+    pdk = _pdk(via_diagonal=[1e6, 2e6, 3e6])
+    with pytest.raises(ValueError, match="'via'"):
+        extract_from_pdk(pdk)
+
+
+def test_diagonal_permittivity_card_is_refused_by_name():
+    pdk = _pdk()
+    card = pdk.material_cards["sio2"]
     card.rf.permittivity.eps_real = [ScalarValue(value=v, unit="") for v in [4, 5, 6]]
-    card.rf.permittivity.conductivity = [
-        ScalarValue(value=v, unit="S/m") for v in [1, 2, 3]
-    ]
-    props = resolve_rf_material_card(card)
-    assert props["permittivity"] == [4, 5, 6]
-    assert props["conductivity"] == [1, 2, 3]
+    with pytest.raises(ValueError, match="'sio2'"):
+        extract_from_pdk(pdk)
+
+
+def test_via_with_diagonal_conductivity_is_not_written_as_an_insulator(tmp_path):
+    """A stack from YAML or code can carry a diagonal conductivity for a via."""
+    stack = extract_from_pdk(_pdk(), include_substrate=True)
+    stack.materials["via"] = {"conductivity": [1e6, 2e6, 3e6]}
+    materials, _ = _config_materials(stack, tmp_path)
+    assert materials[10] == {
+        "Attributes": [10],
+        "Permittivity": 1.0,
+        "Conductivity": [1e6, 2e6, 3e6],
+    }
+
+
+def test_conductor_surface_with_diagonal_conductivity_names_the_material(tmp_path):
+    stack = extract_from_pdk(_pdk(), include_substrate=True)
+    stack.materials["metal"] = {"conductivity": [1e6, 2e6, 3e6]}
+    with pytest.raises(ValueError, match="'metal'"):
+        _config_materials(stack, tmp_path)
 
 
 def test_ihp_cards_reach_palace_stack(tmp_path):
@@ -242,8 +324,5 @@ def test_ihp_cards_reach_palace_stack(tmp_path):
     for layer, sigma in expected.items():
         name = stack.layers[layer].material
         assert resolved[name]["conductivity"] == sigma
-        assert resolved[name]["material_card"] == ihp.PDK.material_cards[
-            name
-        ].model_dump(mode="json")
     assert resolved["sio2"]["permittivity"] == 4.1
     assert resolved["silicon"]["conductivity"] == 2

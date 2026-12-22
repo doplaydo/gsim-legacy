@@ -36,6 +36,13 @@
 
 ## Built-in cards
 
+### Ideal air
+
+`Air` and its `air` alias provide a lossless, nondispersive approximation with
+refractive index 1 and extinction coefficient 0. This is an ideal background
+model, not a measured model of atmospheric conditions. A PDK card with the same
+name takes precedence.
+
 ### Silicon
 
 <!-- markdownlint-disable MD013 MD033 MD060 -->
@@ -85,20 +92,48 @@ print(snapshot.refractive_index)
 ```
 
 Lookup is case-sensitive. A project card with the same name replaces that fallback.
+PDKs can declare `material_aliases` (or module-level `MATERIAL_ALIASES`) mapping
+compatibility names to canonical card keys. These aliases also apply to layer
+materials and FDTD index overrides. No general case folding is performed;
+distinct project material names remain distinct. The built-in `air` alias
+resolves to `Air` unless an exact project card overrides it.
+At gsim's material boundary, alias targets can come from project cards, built-in
+fallbacks, or explicit FDTD overrides. Missing targets are reported when used.
 
-## Palace RF cards
+Meep mode setup preserves drawn `Air`/`air` voids, including inside silicon with
+an air background. These regions keep their declared Z extent instead of being
+discarded or extended into the lower margin. Undrawn Air declarations remain
+excluded from component cross-sections.
+Mode cells and sampling grids use the same non-air Z reference as the reported
+domain, so unused Air padding does not enlarge the actual solver cell.
+Mode geometry honors PDK `mesh_order`: lower values win overlaps, including Air
+voids. Equal priorities retain declaration order; unranked legacy entries keep
+their relative order and precede explicitly ranked regions.
+Explicit 1D Air slabs are retained even with an Air background, so declaration
+order can carve an unranked cutout from an overlapping solid.
+Slab mode treats each entry as a uniform band; component cross-section mode
+applies the layout masks.
 
-Stack extraction reads `PDK.material_cards` (or a module's `MATERIAL_CARDS`). An RF card matching a layer's exact
-material token takes precedence over the legacy material database. Its resolved properties and full card provenance
-survive stack YAML export/import. Explicit `sim.set_material(...)` overrides take precedence over both.
+## Analytic PDK cards
 
-The RF adapter supports constant scalar or diagonal relative permittivity and conductivity, including dielectric loss
-from `eps_imag / eps_real`. It rejects unsupported dispersion, magnetic models, validity constraints, variation, and
-simultaneous nonzero conductivity and dielectric loss instead of substituting generic values. Materials without RF cards
-retain the legacy behavior. Constant RF cards are used unchanged across an RF sweep; this does not establish a measured
-validity band. A dual-regime card's optical model takes precedence within its explicitly declared wavelength band.
+Project cards can use `pdk_schema.AnalyticDispersion` with scalar `n` or `n_squared` output, including AN800's modified
+Sellmeier equations. The resolver converts the simulation wavelength to each declared input unit (`um`, `nm`, or `m`),
+evaluates the stored equation and parameters, and enforces the card's wavelength validity. These models produce a
+lossless snapshot with zero extinction coefficient.
 
-IHP versions publishing RF cards use layer-specific metal, contact, via, and MIM electrode conductivities from the
-[IHP-linked Palace stack](https://github.com/VolkerMuehlhaus/gds2palace_ihp_sg13g2/blob/df29aa608be858f53fbce46f81238b5534812d9b/workflow/SG13G2_200um.xml).
-For example, Metal1 uses 21.64 MS/m and Via1 uses 1.66 MS/m. The substrate card uses 2 S/m (50 ohm cm); it applies when
-the substrate is included. Installing an older IHP version without cards retains the generic material database defaults.
+Analytic inputs other than wavelength and `eps_real` output are not supported by the scalar index resolver. Invalid or
+non-real equation results raise `MaterialModelError`; out-of-range wavelengths raise `WavelengthOutOfRangeError`.
+
+## Palace material overrides
+
+A constant RF card of the PDK sets the permittivity, loss and conductivity that the Palace config
+uses for the materials of the stack. Stack extraction reads a scalar permittivity, the loss tangent
+`eps_imag / eps_real` and a scalar conductivity. It raises an error that names the material for a
+dispersive or magnetic RF model, a wrong unit, or a diagonal (three-value) conductivity.
+
+`sim.set_material(name, ...)` is laid over the stack entry of that material, and the properties it
+sets win. The others stay as the stack has them. For example, `set_material("sio2",
+loss_tangent=0.01)` keeps the permittivity of the stack, and `set_material("silicon",
+permittivity=12.5)` keeps its conductivity. A constant permittivity in the override replaces the
+dispersion models of the entry. A conductivity or a loss tangent replaces the other one, because Palace takes only one of
+them per material.

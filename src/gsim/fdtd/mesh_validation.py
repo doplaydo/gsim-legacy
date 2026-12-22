@@ -5,8 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import meshio
+import numpy as np
 
 from gsim.fdtd.models import FDTDGeometryError, MeshManifest
+
+MESH_BOUNDS_TOLERANCE_NM = 1e-7
 
 
 def _manifest_names(manifest: MeshManifest) -> set[str]:
@@ -37,7 +40,21 @@ def validate_mesh(mesh_path: Path, manifest: MeshManifest) -> None:
             "GDSFactory FDTD requires sequential one-based node IDs."
         )
 
-    mesh = meshio.read(mesh_path)
+    mesh = meshio.read(mesh_path, file_format="gmsh")
+    # Match the solver's all-node AABB containment check, including nodes that
+    # are not referenced by a material or port element.
+    if (
+        not np.isfinite(mesh.points).all()
+        or np.any(
+            mesh.points < np.asarray(manifest.domain_min_nm) - MESH_BOUNDS_TOLERANCE_NM
+        )
+        or np.any(
+            mesh.points > np.asarray(manifest.domain_max_nm) + MESH_BOUNDS_TOLERANCE_NM
+        )
+    ):
+        raise FDTDGeometryError(
+            "Mesh nodes must be contained in the non-PML domain bounds."
+        )
     actual_names = set(mesh.field_data)
     expected_names = _manifest_names(manifest)
     if actual_names != expected_names:
