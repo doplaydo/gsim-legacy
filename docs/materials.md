@@ -137,3 +137,6 @@ loss_tangent=0.01)` keeps the permittivity of the stack, and `set_material("sili
 permittivity=12.5)` keeps its conductivity. A constant permittivity in the override replaces the
 dispersion models of the entry. A conductivity or a loss tangent replaces the other one, because Palace takes only one of
 them per material.
+
+At optical wavelengths the dispersion model of the material sets the permittivity and the loss, and the conductivity is
+not used, with or without an override.
