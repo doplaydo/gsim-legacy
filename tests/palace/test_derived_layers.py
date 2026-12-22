@@ -15,6 +15,11 @@ import pytest
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
+from gsim.common.cross_section import (
+    extract_xy_polygons,
+    extract_xz_rectangles,
+    extract_yz_rectangles,
+)
 from gsim.common.materials import GSIM_MATERIAL_CARDS
 from gsim.common.pdk import resolve_passive_pcell
 from gsim.common.stack import Layer, LayerStack, get_stack
@@ -310,6 +315,37 @@ def test_boolean_levels_are_meshed_as_their_evaluated_region(stack: LayerStack) 
     finally:
         gmsh.clear()
         gmsh.finalize()
+
+
+def test_a_section_cuts_the_evaluated_region_of_boolean_levels(
+    stack: LayerStack,
+) -> None:
+    """A 2D section shows the etched level, not the raw polygons of its GDS layer."""
+
+    def edges(section, name: str, axis: str) -> list[float]:
+        return [
+            getattr(r, f"{axis}{end}")
+            for r in section
+            if r.layer_name == name
+            for end in (0, 1)
+        ]
+
+    shallow = _shallow_strip()
+    along = extract_xz_rectangles(shallow, stack, 0.0)
+    assert edges(along, "core", "x") == pytest.approx([0, 4, 6, 10])
+    assert edges(along, "shallow_etch", "x") == pytest.approx([4, 6])
+
+    across = extract_yz_rectangles(shallow, stack, 5.0)
+    assert edges(across, "core", "y") == []
+    assert edges(across, "shallow_etch", "y") == pytest.approx([-0.25, 0.25])
+    assert edges(extract_yz_rectangles(shallow, stack, 1.0), "core", "y") == (
+        pytest.approx([-0.25, 0.25])
+    )
+
+    core = [
+        p for p in extract_xy_polygons(shallow, stack, 0.1) if p.layer_name == "core"
+    ]
+    assert sum(Polygon(p.exterior).area for p in core) == pytest.approx(4.0)
 
 
 def test_symmetry_plane_clips_boolean_levels(stack: LayerStack) -> None:

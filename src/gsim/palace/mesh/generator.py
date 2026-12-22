@@ -245,6 +245,26 @@ def _curve_on_native_2d_domain_wall(
     return on_hmin or on_hmax or on_vmin or on_vmax
 
 
+def _sheet_mesh_size(
+    curve_tag: int,
+    refined_mesh_size: float,
+    refinement_boxes: Sequence[tuple[float, float, float, float, float]],
+) -> float:
+    """Element size of a conductor sheet in an electrostatic section.
+
+    A sheet has a fixed number of elements, so the size field of a refinement
+    box cannot split it. The whole sheet takes the finest size among the boxes
+    it touches.
+    """
+    h0, v0, _, h1, v1, _ = gmsh.model.getBoundingBox(1, curve_tag)
+    touching = [
+        size
+        for h_min, h_max, z_min, z_max, size in refinement_boxes
+        if h0 <= h_max and h1 >= h_min and v0 <= z_max and v1 >= z_min
+    ]
+    return min([refined_mesh_size, *touching])
+
+
 def _ensure_background_material(stack, material: str) -> None:
     """Ensure *material* has an entry in ``stack.materials``.
 
@@ -1706,8 +1726,11 @@ def generate_mesh(
                 for info in groups["pec_surfaces"].values():
                     for tag in info["tags"]:
                         length = kernel.getMass(1, tag)
+                        size = _sheet_mesh_size(
+                            tag, refined_mesh_size, refinement_boxes
+                        )
                         gmsh.model.mesh.setTransfiniteCurve(
-                            tag, max(5, math.ceil(length / refined_mesh_size) + 1)
+                            tag, max(5, math.ceil(length / size) + 1)
                         )
 
             if mesh_grading is not None:

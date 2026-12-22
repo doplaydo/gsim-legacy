@@ -16,6 +16,7 @@ from pathlib import Path
 import gdsfactory as gf
 import numpy as np
 import pytest
+from gdsfactory.technology import LayerLevel, LogicalLayer
 
 from gsim.palace import ElectrostaticSim, MeshGrading
 from gsim.palace._superconductor import SuperconductorConfig
@@ -426,6 +427,59 @@ def test_mesh_grading_is_refused_for_a_section(tmp_path: Path) -> None:
     sim.set_cross_section("x=2")
     with pytest.raises(ValueError, match="mesh_grading is not supported"):
         sim.mesh(**MESH, mesh_grading=MeshGrading(growth_per_um=0.25), verbose=False)
+
+
+def test_a_refinement_box_splits_the_sheet_it_touches(tmp_path: Path) -> None:
+    """The sheet inside the box gets its size, the other one keeps the default."""
+    sim = sheet_sim(tmp_path)
+    sim.set_cross_section("x=2")
+    # The lower electrode spans y in [-5, -3] at z = 0
+    result = sim.mesh(
+        **MESH, refinement_boxes=[(-4.0, -2.0, -0.5, 0.5, 0.05)], verbose=False
+    )
+    config = json.loads(sim.write_config().read_text())
+    msh_path = Path(result.mesh_path)
+    names, elements = _tag_names(msh_path), _line_elements(msh_path)
+    lower, upper = (
+        max(length for length, _, _ in elements[names[entry["Attributes"][0]]])
+        for entry in config["Boundaries"]["Terminal"]
+    )
+    assert lower == pytest.approx(0.05)
+    assert upper == pytest.approx(0.5)
+
+
+def test_a_section_sheet_of_a_boolean_layer_is_the_evaluated_one(
+    tmp_path: Path,
+) -> None:
+    """Metal minus a mask gives two sheets with the masked part left out."""
+    sim = sheet_sim(tmp_path)
+    component = sim.component
+    assert component is not None
+    mask = (2, 0)
+    # Takes y in [-4.5, -3.5] out of the lower electrode, at the cut only
+    component.add_polygon([(1, -4.5), (3, -4.5), (3, -3.5), (1, -3.5)], layer=mask)
+    metal = LogicalLayer(layer=(1, 0)) - LogicalLayer(layer=mask)
+    level = LayerLevel(
+        layer=metal,
+        derived_layer=LogicalLayer(layer=(10, 0)),
+        thickness=0,
+        zmin=0,
+        material="aluminum",
+    )
+    assert sim.stack is not None
+    sim.stack.layers["metal"].set_derived_source(level)
+
+    msh_path, config = _meshed(sim)
+
+    nodes = _node_xy(msh_path)
+    first = config["Boundaries"]["Terminal"][0]["Attributes"][0]
+    pieces = _line_elements(msh_path)[_tag_names(msh_path)[first]]
+    assert _group_length(pieces) == pytest.approx(1.0)
+    assert not any(
+        -4.5 + 1e-6 < nodes[tag][0] < -3.5 - 1e-6
+        for _, pair, _ in pieces
+        for tag in pair
+    )
 
 
 def test_a_section_cannot_share_its_mesh(tmp_path: Path) -> None:
