@@ -100,7 +100,7 @@
       }
       button.group-button {
         background: var(--group-color);
-        color: var(--group-text-color);
+        color: var(--group-text-color, #101216);
         display: flex;
         align-items: baseline;
         justify-content: space-between;
@@ -215,8 +215,7 @@
         outline: none;
       }
       .gizmo-target circle {
-        stroke: #101216;
-        stroke-width: 2;
+        stroke: none;
       }
       .gizmo-axis-target circle {
         fill: #4f9cff;
@@ -627,14 +626,16 @@
       }
 
       function surfaceGroups(mesh) {
+        // Ports overlay material faces, which must remain when a port is hidden.
         const explicitKeys = new Set(
           mesh.triangles
             .filter(
-              (item) =>
-                shouldInclude(mesh, item.group) &&
-                !isInternalGroup(mesh, item.group),
+              (triangle) =>
+                shouldInclude(mesh, triangle.group) &&
+                !isInternalGroup(mesh, triangle.group) &&
+                !isPortGroup(mesh, triangle.group),
             )
-            .map((item) => faceKey(...item.nodes)),
+            .map((triangle) => faceKey(...triangle.nodes)),
         );
         const faces = new Map();
         const tetFaces = [
@@ -759,10 +760,16 @@
       }
 
       function colorFor(mesh, group) {
-        if (isPortGroup(mesh, group) && options.portColor !== null)
-          return new THREE.Color(options.portColor);
-        if (group === currentLargestGroup && options.largestGroupColor !== null)
-          return new THREE.Color(options.largestGroupColor);
+        const color = groupStyle(mesh, group).color;
+        if (color !== undefined) return new THREE.Color(color);
+        if (isPortGroup(mesh, group)) {
+          if (options.portColor !== null)
+            return new THREE.Color(options.portColor);
+        }
+        if (group === currentLargestGroup) {
+          if (options.largestGroupColor !== null)
+            return new THREE.Color(options.largestGroupColor);
+        }
         const displayGroup = displayGroupKey(mesh, group);
         if (!physicalGroupColors.has(displayGroup)) {
           physicalGroupColors.set(
@@ -775,6 +782,13 @@
         return new THREE.Color(physicalGroupColors.get(displayGroup));
       }
 
+      function groupTextColor(color) {
+        // THREE stores linear RGB. Choose the higher-contrast label color.
+        const luminance =
+          0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+        return luminance > 0.193 ? "#101216" : "#ffffff";
+      }
+
       function groupName(mesh, group) {
         return mesh.names.get(group) ?? `Group ${group}`;
       }
@@ -785,20 +799,14 @@
 
       function displayGroupName(mesh, group) {
         const name = groupName(mesh, group);
+        if (!options.mergeSurfaceVariants) return name;
         return group.startsWith("2_") ? name.replace(/_(xy|z)$/, "") : name;
       }
 
       function displayGroupKey(mesh, group) {
+        // Without merging, every physical group keeps its own control and color.
+        if (!options.mergeSurfaceVariants) return group;
         return `${groupType(group)}:${displayGroupName(mesh, group)}`;
-      }
-
-      function textColorFor(color) {
-        const hex = color.getHex();
-        const red = (hex >> 16) & 0xff;
-        const green = (hex >> 8) & 0xff;
-        const blue = hex & 0xff;
-        const luminance = (0.299 * red + 0.587 * green + 0.114 * blue) / 255;
-        return luminance > 0.52 ? "#101216" : "#f4f7fb";
       }
 
       function isOuterBoundaryGroup(mesh, group) {
@@ -808,6 +816,7 @@
       }
 
       function isInternalGroup(mesh, group) {
+        if (!options.filterInternalGroups) return false;
         const name = groupName(mesh, group);
         const lowerName = name.toLowerCase();
         const isMaterialInterface =
@@ -827,28 +836,34 @@
         return options.includeInternalGroups || !isInternalGroup(mesh, group);
       }
 
-      function shouldShow(mesh, group) {
+      function matchesGroup(patterns, mesh, group) {
+        // A group tag such as "3_1" always matches exactly.
         const name = groupName(mesh, group);
         const displayName = displayGroupName(mesh, group);
-        if (
-          options.showGroups &&
-          !options.showGroups.includes(name) &&
-          !options.showGroups.includes(displayName) &&
-          !options.showGroups.includes(group)
-        )
+        return patterns.some((pattern) => {
+          if (pattern === group) return true;
+          if (options.groupMatch === "substring")
+            return name.includes(pattern) || displayName.includes(pattern);
+          return pattern === name || pattern === displayName;
+        });
+      }
+
+      function shouldShow(mesh, group) {
+        if (matchesGroup(options.hideGroups, mesh, group)) return false;
+        if (options.showGroups)
+          return matchesGroup(options.showGroups, mesh, group);
+        if (options.filterInternalGroups && isOuterBoundaryGroup(mesh, group))
           return false;
-        if (!options.showGroups && isOuterBoundaryGroup(mesh, group))
+        if (options.includeInternalGroups && isInternalGroup(mesh, group))
           return false;
-        if (
-          !options.showGroups &&
-          options.includeInternalGroups &&
-          isInternalGroup(mesh, group)
-        )
-          return false;
+        return groupStyle(mesh, group).visible !== false;
+      }
+
+      function groupStyle(mesh, group) {
         return (
-          !options.hideGroups.includes(name) &&
-          !options.hideGroups.includes(displayName) &&
-          !options.hideGroups.includes(group)
+          options.groupStyles?.[groupName(mesh, group)] ??
+          options.groupStyles?.[group] ??
+          {}
         );
       }
 
@@ -946,10 +961,16 @@
           rawGeometry.dispose();
         }
         const color = colorFor(mesh, group);
+        const style = groupStyle(mesh, group);
         const opacity =
+          style.opacity ??
           options.groupOpacity ??
           (isLargestMaterial ? (isSlice ? 0.55 : 0.35) : 1);
         const transparent = opacity < 1;
+        // Separate coplanar groups without moving vertices; keep edges in front.
+        const surfaceOffset = isPortGroup(mesh, group)
+          ? 1
+          : groupRoots.size + 2;
         const material = new THREE.MeshStandardMaterial({
           color,
           roughness: 0.72,
@@ -962,8 +983,8 @@
           opacity,
           depthWrite: !transparent,
           polygonOffset: true,
-          polygonOffsetFactor: 1,
-          polygonOffsetUnits: 1,
+          polygonOffsetFactor: surfaceOffset,
+          polygonOffsetUnits: surfaceOffset,
         });
         const face = new THREE.Mesh(geometry, material);
         const groupRoot = new THREE.Group();
@@ -1007,12 +1028,8 @@
             `${size.map((value) => formatNumber(value)).join(" × ")} µm`,
           ],
         ];
-        if (options.cellSizeNm) {
-          const pmlCells = options.pmlCells ?? 0;
-          const interiorGrid = size.map((value) =>
-            Math.ceil((value * 1000) / options.cellSizeNm),
-          );
-          const yeeGrid = interiorGrid.map((count) => count + 2 * pmlCells);
+        if (options.gridShape) {
+          const yeeGrid = options.gridShape;
           const totalCells = yeeGrid.reduce(
             (product, count) => product * count,
             1,
@@ -1024,7 +1041,7 @@
             ],
             [options.cellCountLabel, `\u2248 ${totalCells.toLocaleString()}`],
           );
-        } else {
+        } else if (options.showElementCount) {
           const elementCount = mesh.tetrahedra.length || mesh.triangles.length;
           stats.push([options.cellCountLabel, elementCount.toLocaleString()]);
         }
@@ -1109,7 +1126,7 @@
           button.append(name, type);
           const color = colorFor(mesh, group);
           button.style.setProperty("--group-color", `#${color.getHexString()}`);
-          button.style.setProperty("--group-text-color", textColorFor(color));
+          button.style.setProperty("--group-text-color", groupTextColor(color));
           button.classList.toggle("off", !roots.some((root) => root.visible));
           button.addEventListener("click", () => {
             const visible = !roots.some((root) => root.visible);

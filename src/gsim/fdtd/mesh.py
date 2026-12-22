@@ -10,9 +10,10 @@ from typing import Any
 import gmsh
 
 from gsim.common.pdk import ResolvedLayer, ResolvedPassivePcell, ResolvedPort
+from gsim.fdtd.domain import Padding, background_bounds_nm
 from gsim.fdtd.mesh_geometry import GEOMETRY_TOLERANCE_NM, UM_TO_NM
 from gsim.fdtd.mesh_loft import add_layer_volumes
-from gsim.fdtd.mesh_validation import validate_mesh
+from gsim.fdtd.mesh_validation import MESH_BOUNDS_TOLERANCE_NM, validate_mesh
 from gsim.fdtd.models import (
     FDTDGeometryError,
     MeshGroup,
@@ -50,6 +51,20 @@ def _restore_gmsh_options(option_values: Mapping[str, float]) -> None:
         gmsh.option.setNumber(option_name, value)
 
 
+def _force_lf_line_endings(path: Path) -> None:
+    """Rewrite an ASCII file with LF line endings.
+
+    Gmsh writes ASCII meshes in text mode, so they come out CRLF on Windows.
+    The FDTD solver's MSH reader only accepts LF.
+
+    ASCII only: this relies on ``generate_mesh`` setting ``Mesh.Binary = 0``.
+    On a binary mesh it would corrupt any data bytes that happen to be CRLF.
+    """
+    content = path.read_bytes()
+    if b"\r\n" in content:
+        path.write_bytes(content.replace(b"\r\n", b"\n"))
+
+
 def _priority_by_mesh_order(
     layers: Mapping[str, ResolvedLayer],
 ) -> dict[str, int]:
@@ -62,85 +77,6 @@ def _priority_by_mesh_order(
     return {name: order_priority[layer.mesh_order] for name, layer in layers.items()}
 
 
-def background_bounds_nm(
-    resolved: ResolvedPassivePcell,
-    background_material: str,
-    padding_um: float,
-    *,
-    x_bounds: tuple[float, float] | None = None,
-    y_bounds: tuple[float, float] | None = None,
-    z_bounds: tuple[float, float] | None = None,
-) -> tuple[float, float, float, float, float, float]:
-    """Build a port-aligned background box from PDK and optional axis bounds."""
-    lower, upper = resolved.bounds
-    port_axes = {
-        next(index for index, value in enumerate(port.normal) if value)
-        for port in resolved.ports.values()
-        if not port.is_vertical
-    }
-    x_padding = 0.0 if 0 in port_axes else padding_um
-    y_padding = 0.0 if 1 in port_axes else padding_um
-
-    if z_bounds is not None:
-        z_lower, z_upper = z_bounds
-    else:
-        background_z_bounds = []
-        for level in resolved.layer_stack.layers.values():
-            if level.material != background_material or level.thickness == 0:
-                continue
-            level_zmax = float(level.zmin + level.thickness)
-            background_z_bounds.append(
-                (
-                    min(float(level.zmin), level_zmax),
-                    max(float(level.zmin), level_zmax),
-                )
-            )
-        if background_z_bounds:
-            z_lower = min(lower[2], *(bounds[0] for bounds in background_z_bounds))
-            z_upper = max(upper[2], *(bounds[1] for bounds in background_z_bounds))
-        else:
-            z_lower = lower[2] - padding_um
-            z_upper = upper[2] + padding_um
-
-    automatic_bounds = (
-        lower[0] - x_padding,
-        lower[1] - y_padding,
-        z_lower,
-        upper[0] + x_padding,
-        upper[1] + y_padding,
-        z_upper,
-    )
-    explicit_bounds = (x_bounds, y_bounds, z_bounds)
-    final_bounds = list(automatic_bounds)
-    for axis, (axis_name, requested_bounds) in enumerate(
-        zip(("x", "y", "z"), explicit_bounds, strict=True)
-    ):
-        if requested_bounds is None:
-            continue
-        requested_lower, requested_upper = requested_bounds
-        if requested_lower >= requested_upper:
-            raise FDTDGeometryError(
-                f"domain.{axis_name}_bounds lower bound must be smaller than "
-                "its upper bound."
-            )
-        if requested_lower > lower[axis] or requested_upper < upper[axis]:
-            raise FDTDGeometryError(
-                f"domain.{axis_name}_bounds {requested_bounds} must contain "
-                f"the geometry bounds ({lower[axis]}, {upper[axis]})."
-            )
-        final_bounds[axis] = requested_lower
-        final_bounds[axis + 3] = requested_upper
-
-    return (
-        final_bounds[0] * UM_TO_NM,
-        final_bounds[1] * UM_TO_NM,
-        final_bounds[2] * UM_TO_NM,
-        final_bounds[3] * UM_TO_NM,
-        final_bounds[4] * UM_TO_NM,
-        final_bounds[5] * UM_TO_NM,
-    )
-
-
 def _add_physical_group(dimension: int, tags: list[int], name: str) -> int:
     """Create a named Gmsh physical group and return its actual tag."""
     if not tags:
@@ -148,6 +84,55 @@ def _add_physical_group(dimension: int, tags: list[int], name: str) -> int:
     physical_tag = gmsh.model.addPhysicalGroup(dimension, tags)
     gmsh.model.setPhysicalName(dimension, physical_tag, name)
     return physical_tag
+
+
+def _clip_layer_to_background(
+    kernel: Any,
+    volume_tags: list[int],
+    background_tag: int,
+    bounds: tuple[float, float, float, float, float, float],
+    *,
+    allow_empty: bool = False,
+) -> list[int]:
+    """Trim sidewall overhangs to the physical domain before assigning groups.
+
+    Disconnected polygons need not own a guided port, so port-conditioned
+    contours alone cannot enforce domain containment. Intersect the finished
+    solids instead, preserving the taper everywhere inside the domain.
+    """
+    bounded_tags = []
+    for tag in volume_tags:
+        solid_bounds = kernel.getBoundingBox(3, tag)
+        # OCC bounds include tolerance padding even for an exactly contained
+        # solid. Avoid clipping solely because of that numerical padding.
+        if all(
+            solid_bounds[axis] >= bounds[axis] - MESH_BOUNDS_TOLERANCE_NM
+            and solid_bounds[axis + 3] <= bounds[axis + 3] + MESH_BOUNDS_TOLERANCE_NM
+            for axis in range(3)
+        ):
+            bounded_tags.append(tag)
+            continue
+        # Reusing the domain solid can share partially coincident faces with
+        # cropped fills, producing an invalid overlapping boundary mesh.
+        clipping_tool = kernel.copy([(3, background_tag)])
+        entities, _ = kernel.intersect(
+            [(3, tag)], clipping_tool, removeObject=True, removeTool=True
+        )
+        clipped_tags = [tag for dimension, tag in entities if dimension == 3]
+        if not clipped_tags and not allow_empty:
+            raise FDTDGeometryError(
+                "A material volume has no solid intersection with the FDTD domain."
+            )
+        bounded_tags.extend(clipped_tags)
+    return bounded_tags
+
+
+def _nonempty_layer_volumes(tags: dict[str, list[int]]) -> dict[str, list[int]]:
+    """Omit cropped islands and require an intersecting material volume."""
+    nonempty = {name: volumes for name, volumes in tags.items() if volumes}
+    if not nonempty:
+        raise FDTDGeometryError("The explicit domain contains no material geometry.")
+    return nonempty
 
 
 def _port_surface_tags(
@@ -316,16 +301,18 @@ def generate_mesh(
     mesh_path: Path,
     *,
     background_material: str,
-    background_padding_um: float,
+    padding: Padding,
     mesh_size_nm: float,
     geometry_tolerance_nm: float,
+    padding_x: Padding | None = None,
+    padding_y: Padding | None = None,
+    padding_z: Padding | None = None,
     x_bounds: tuple[float, float] | None = None,
     y_bounds: tuple[float, float] | None = None,
     z_bounds: tuple[float, float] | None = None,
+    clip_geometry: bool | None = None,
 ) -> MeshManifest:
     """Generate an exact-boundary transfer mesh with coarse volume tetrahedra."""
-    if background_padding_um <= 0:
-        raise FDTDGeometryError("background_padding_um must be positive.")
     if mesh_size_nm <= 0:
         raise FDTDGeometryError("mesh_size_nm must be positive.")
     if not 0 < geometry_tolerance_nm <= 30:
@@ -337,24 +324,28 @@ def generate_mesh(
             "Layer name 'background' is reserved by GDSFactory FDTD."
         )
 
+    background_bounds = background_bounds_nm(
+        resolved,
+        background_material,
+        padding,
+        padding_x=padding_x,
+        padding_y=padding_y,
+        padding_z=padding_z,
+        x_bounds=x_bounds,
+        y_bounds=y_bounds,
+        z_bounds=z_bounds,
+        clip_geometry=clip_geometry,
+    )
     initialized_here = not bool(gmsh.isInitialized())
     caller_option_values = {} if initialized_here else _snapshot_gmsh_options()
     if initialized_here:
-        gmsh.initialize()
+        gmsh.initialize(readConfigFiles=False)
     else:
         gmsh.clear()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("gsim_fdtd")
         kernel = gmsh.model.occ
-        background_bounds = background_bounds_nm(
-            resolved,
-            background_material,
-            background_padding_um,
-            x_bounds=x_bounds,
-            y_bounds=y_bounds,
-            z_bounds=z_bounds,
-        )
         guided_ports = {
             name: port for name, port in resolved.ports.items() if not port.is_vertical
         }
@@ -374,12 +365,28 @@ def generate_mesh(
             name: add_layer_volumes(
                 kernel,
                 layer,
-                [port for port in guided_ports.values() if port.layer_key == name],
+                [
+                    port
+                    for port in guided_ports.values()
+                    if name in port.physical_layer_keys
+                ],
                 geometry_tolerance_nm=geometry_tolerance_nm,
             )
             for name, layer in resolved.layers.items()
         }
+        layer_volume_tags = {
+            name: _clip_layer_to_background(
+                kernel,
+                tags,
+                background_tag,
+                background_bounds,
+                allow_empty=bool(clip_geometry) or resolved.port_z_bounds is not None,
+            )
+            for name, tags in layer_volume_tags.items()
+        }
         kernel.synchronize()
+
+        layer_volume_tags = _nonempty_layer_volumes(layer_volume_tags)
 
         background_physical_tag = _add_physical_group(3, [background_tag], "background")
         priorities = _priority_by_mesh_order(resolved.layers)
@@ -398,7 +405,11 @@ def generate_mesh(
             layer_key = _guided_layer_key(port)
             surface_tags = _port_surface_tags(
                 port,
-                layer_volume_tags[layer_key],
+                [
+                    tag
+                    for key in port.physical_layer_keys
+                    for tag in layer_volume_tags[key]
+                ],
                 claimed_surfaces,
             )
             physical_name = f"port_{name}"
@@ -420,6 +431,8 @@ def generate_mesh(
             },
             layers=layer_groups,
             ports=port_groups,
+            domain_min_nm=(xmin, ymin, zmin),
+            domain_max_nm=(xmax, ymax, zmax),
         )
 
         gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
@@ -436,6 +449,7 @@ def generate_mesh(
         gmsh.model.mesh.generate(3)
         _validate_material_entity_mesh(layer_volume_tags, geometry_tolerance_nm)
         gmsh.write(str(mesh_path))
+        _force_lf_line_endings(mesh_path)
     except FDTDGeometryError:
         raise
     except Exception as error:

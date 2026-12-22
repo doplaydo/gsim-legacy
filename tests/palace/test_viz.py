@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from gsim.common.viz import MeshViewer
 from gsim.palace import DrivenSim
+from tests._viewer_js import group_rules, node_positions, requires_node
 
 _TETRAHEDRON_MESH = """$MeshFormat
 2.2 0 8
@@ -66,6 +69,91 @@ def test_plot_3d_uses_palace_units_and_footer(tmp_path: Path) -> None:
     )
     assert '"colorPalette":["#123456","gold"]' in custom_viewer.html
     assert '"groupOpacity":0.3' in custom_viewer.html
+
+
+_GROUPS = {
+    "3_1": "metal1",
+    "3_2": "dielectric",
+    "2_3": "P1",
+    "2_4": "metal1__dielectric",
+    "2_5": "air__None",
+    "2_6": "refinement_near_port",
+    "2_7": "cpw_xy",
+    "2_8": "cpw_z",
+}
+
+
+def _simulation(tmp_path: Path) -> DrivenSim:
+    simulation = DrivenSim()
+    simulation.set_output_dir(tmp_path)
+    (tmp_path / "palace.msh").write_text(_TETRAHEDRON_MESH, encoding="utf8")
+    return simulation
+
+
+def test_plot_3d_reads_the_mesh_named_by_the_last_mesh_result(
+    tmp_path: Path,
+) -> None:
+    simulation = _simulation(tmp_path)
+    (tmp_path / "palace.msh").rename(tmp_path / "chip.msh")
+    mesh_result: Any = SimpleNamespace(model_name="chip")
+    simulation._last_mesh_result = mesh_result
+
+    assert '"title":"GDSFactory Palace"' in simulation.plot_3d().html
+
+
+def test_plot_3d_embeds_substring_matching_like_plot_mesh(tmp_path: Path) -> None:
+    simulation = _simulation(tmp_path)
+
+    html = simulation.plot_3d(show_groups=["metal", "P"], hide_groups=["cpw"]).html
+
+    assert '"groupMatch":"substring"' in html
+    assert '"showGroups":["metal","P"]' in html
+    assert '"hideGroups":["cpw"]' in html
+    assert '"showGroups":null' in simulation.plot_3d().html
+    # An empty list shows every group, as in plot_mesh.
+    assert '"showGroups":null' in simulation.plot_3d(show_groups=[]).html
+
+
+@requires_node
+def test_plot_3d_selects_groups_by_substring(tmp_path: Path) -> None:
+    simulation = _simulation(tmp_path)
+
+    default = group_rules(simulation.plot_3d().html, _GROUPS)
+    by_text = group_rules(
+        simulation.plot_3d(
+            show_groups=["metal", "P"], include_internal_groups=True
+        ).html,
+        _GROUPS,
+    )
+    hidden = group_rules(simulation.plot_3d(hide_groups=["cpw"]).html, _GROUPS)
+
+    # Internal groups are left out and the outer boundary starts hidden.
+    assert {g for g, rule in default.items() if not rule["include"]} == {
+        "2_4",
+        "2_6",
+    }
+    assert {g for g, rule in default.items() if not rule["show"]} == {"2_5"}
+    assert {g for g, rule in by_text.items() if rule["show"]} == {
+        "3_1",
+        "2_3",
+        "2_4",
+    }
+    assert {g for g, rule in hidden.items() if not rule["show"]} == {
+        "2_5",
+        "2_7",
+        "2_8",
+    }
+    # Surface variants share one control label.
+    assert default["2_7"]["label"] == default["2_8"]["label"] == "cpw"
+
+
+@requires_node
+def test_plot_3d_places_the_mesh_in_micrometers(tmp_path: Path) -> None:
+    viewer = _simulation(tmp_path).plot_3d()
+
+    positions = node_positions(viewer.html, _TETRAHEDRON_MESH)
+
+    assert positions == [[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]]
 
 
 def test_plot_3d_requires_generated_mesh(tmp_path: Path) -> None:

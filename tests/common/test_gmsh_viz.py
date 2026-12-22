@@ -91,6 +91,54 @@ def test_common_viewer_embeds_custom_group_style(tmp_path: Path) -> None:
     assert '"largestGroupColor":null' in viewer.html
 
 
+def test_common_viewer_embeds_selection_and_grid_defaults(tmp_path: Path) -> None:
+    viewer = plot_mesh_interactive(_write_mesh(tmp_path / "mesh.msh"))
+
+    assert '"filterInternalGroups":true' in viewer.html
+    assert '"mergeSurfaceVariants":true' in viewer.html
+    assert '"showElementCount":true' in viewer.html
+    assert '"groupMatch":"exact"' in viewer.html
+    assert '"groupStyles":{}' in viewer.html
+    assert '"gridShape":null' in viewer.html
+    assert "function matchesGroup" in viewer.html
+
+
+def test_common_viewer_embeds_styles_and_grid_shape(tmp_path: Path) -> None:
+    viewer = plot_mesh_interactive(
+        _write_mesh(tmp_path / "mesh.msh"),
+        group_styles={"surface": {"color": "#123456", "opacity": 0.5}},
+        grid_shape=(4, 5, 6),
+        group_match="substring",
+        filter_internal_groups=False,
+        merge_surface_variants=False,
+        show_element_count=False,
+    )
+
+    assert '"groupStyles":{"surface":{"color":"#123456","opacity":0.5}}' in viewer.html
+    assert '"gridShape":[4,5,6]' in viewer.html
+    assert '"groupMatch":"substring"' in viewer.html
+    assert '"filterInternalGroups":false' in viewer.html
+    assert '"mergeSurfaceVariants":false' in viewer.html
+    assert '"showElementCount":false' in viewer.html
+
+
+@pytest.mark.parametrize("grid_shape", [(1, 2), (1, 2, 0), (1, 2, 3.0), (1, 2, True)])
+def test_common_viewer_rejects_invalid_grid_shape(
+    tmp_path: Path, grid_shape: object
+) -> None:
+    mesh_path = _write_mesh(tmp_path / "mesh.msh")
+
+    with pytest.raises(ValueError, match="grid_shape"):
+        plot_mesh_interactive(mesh_path, grid_shape=grid_shape)  # type: ignore[arg-type]
+
+
+def test_common_viewer_rejects_unknown_group_match(tmp_path: Path) -> None:
+    mesh_path = _write_mesh(tmp_path / "mesh.msh")
+
+    with pytest.raises(ValueError, match="group_match"):
+        plot_mesh_interactive(mesh_path, group_match="regex")  # type: ignore[arg-type]
+
+
 def test_generic_pdk_palette_preserves_unique_layer_view_order() -> None:
     palette = generic_pdk_color_palette()
 

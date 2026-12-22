@@ -47,6 +47,22 @@ def demo_component(length: float = 2.0, port_orientation: float = 0) -> gf.Compo
     return component
 
 
+def virtual_port_component(port_center: tuple[float, float] = (0, 0)) -> gf.Component:
+    component = gf.Component()
+    component.add_polygon(
+        [(0, -0.25), (2, -0.25), (2, 0.25), (0, 0.25)],
+        layer=(1, 0),
+    )
+    component.add_port(
+        name="o1",
+        center=port_center,
+        width=0.5,
+        orientation=180,
+        layer=(100, 0),
+    )
+    return component
+
+
 def make_test_pdk(
     *,
     core_material: str | None = "Si",
@@ -113,12 +129,48 @@ def test_resolves_named_component_stack_materials_and_ports() -> None:
     assert set(result.layers) == {"core_key", "oxide"}
     assert set(result.materials) == {"Si", "SiO2"}
     assert result.materials["Si"].source == "project"
-    assert result.materials["Si"].refractive_index == pytest.approx(3.4757)
+    assert result.materials["Si"].refractive_index == pytest.approx(3.475687046)
     assert result.materials["SiO2"].source == "gsim"
     assert result.bounds == ((-0.5, -0.75, -2.0), (3.5, 0.75, 0.22))
     assert result.ports["o1"].normal == (-1, 0, 0)
     assert result.ports["o2"].normal == (1, 0, 0)
     assert result.ports["o1"].layer_key == "core_key"
+
+
+def test_virtual_port_layer_maps_to_physical_stack_geometry() -> None:
+    result = resolve_passive_pcell(
+        virtual_port_component(),
+        pdk=make_test_pdk(),
+        port_layer_map={(100, 0): "core_key"},
+    )
+
+    assert set(result.layers) == {"core_key"}
+    assert result.ports["o1"].layer_key == "core_key"
+    assert result.ports["o1"].material == "Si"
+    assert result.ports["o1"].center == (0, 0, 0.11)
+
+
+def test_unmapped_virtual_port_layer_is_rejected() -> None:
+    with pytest.raises(UnsupportedPortError, match="does not map"):
+        resolve_passive_pcell(virtual_port_component(), pdk=make_test_pdk())
+
+
+def test_virtual_port_map_requires_resolved_physical_layer() -> None:
+    with pytest.raises(UnsupportedPortError, match="has no resolved geometry"):
+        resolve_passive_pcell(
+            virtual_port_component(),
+            pdk=make_test_pdk(),
+            port_layer_map={(100, 0): "missing"},
+        )
+
+
+def test_virtual_port_map_requires_port_on_physical_geometry() -> None:
+    with pytest.raises(UnsupportedPortError, match="outside resolved geometry"):
+        resolve_passive_pcell(
+            virtual_port_component(port_center=(-0.1, 0)),
+            pdk=make_test_pdk(),
+            port_layer_map={(100, 0): "core_key"},
+        )
 
 
 def test_preserves_derived_geometry_and_authoritative_layer_fields() -> None:
@@ -136,6 +188,21 @@ def test_preserves_derived_geometry_and_authoritative_layer_fields() -> None:
     assert core.z_to_bias == ([0, 0.22], [0, 0.01])
     assert core.mesh_order == 1
     assert (10, 0) in result.derived_component.layers
+
+
+def test_info_mesh_order_overrides_layer_level_field() -> None:
+    """PDKs that keep the order in ``info['mesh_order']`` are honoured.
+
+    IHP stores the real order in ``LayerLevel.info`` and leaves the
+    ``mesh_order`` field at its class default, so the canonical resolver must
+    prefer ``info`` (gsim#230).
+    """
+    pdk = make_test_pdk()
+    pdk.get_layer_stack().layers["core_key"].info = {"mesh_order": 42}
+
+    result = resolve_passive_pcell("demo", pdk=pdk)
+
+    assert result.layers["core_key"].mesh_order == 42
 
 
 def test_preexisting_derived_target_does_not_replace_source_geometry() -> None:
@@ -202,6 +269,52 @@ def test_resolves_component_from_gdsfactory_generic_pdk() -> None:
     assert set(result.layers) == {"core"}
     assert result.materials["si"].source == "project"
     assert set(result.ports) == {"o1", "o2"}
+
+
+def mark_background(level: LayerLevel, exclude_layers: tuple = ()) -> None:
+    """Flag a level as background, also on gdsfactory without the field."""
+    object.__setattr__(level, "background", True)
+    object.__setattr__(level, "background_exclude_layers", exclude_layers)
+
+
+@pytest.mark.parametrize(
+    ("exclude_layers", "expected_area"),
+    [((), 3.0 * 1.5), (((2, 0),), 3.0 * 1.5 - 0.5 * 0.25)],
+)
+def test_background_level_without_polygons_fills_bounding_box(
+    exclude_layers: tuple,
+    expected_area: float,
+) -> None:
+    pdk = make_test_pdk()
+    blanket = LayerLevel(
+        layer=LogicalLayer(layer=(4, 0)),
+        thickness=2,
+        zmin=-2,
+        mesh_order=5,
+        material="SiO2",
+    )
+    mark_background(blanket, exclude_layers)
+    assert pdk.layer_stack is not None
+    pdk.layer_stack.layers["blanket"] = blanket
+
+    result = resolve_passive_pcell(demo_component(), pdk=pdk)
+
+    resolved = result.layers["blanket"]
+    assert resolved.geometry.area == pytest.approx(expected_area)
+    assert resolved.geometry.bounds == pytest.approx((-0.5, -0.75, 2.5, 0.75))
+    assert resolved.material == "SiO2"
+    assert (resolved.zmin, resolved.zmax) == (-2, 0)
+    assert resolved.mesh_order == 5
+
+
+def test_background_level_replaces_its_source_polygons() -> None:
+    pdk = make_test_pdk()
+    assert pdk.layer_stack is not None
+    mark_background(pdk.layer_stack.layers["core_key"])
+
+    result = resolve_passive_pcell(demo_component(), pdk=pdk)
+
+    assert result.layers["core_key"].geometry.area == pytest.approx(3.0 * 1.5)
 
 
 @pytest.mark.parametrize(

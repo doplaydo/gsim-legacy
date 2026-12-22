@@ -1,4 +1,6 @@
-# gsim 0.4.0
+# gsim 0.12.0
+
+[![codecov](https://codecov.io/gh/gdsfactory/gsim/branch/main/graph/badge.svg)](https://codecov.io/gh/gdsfactory/gsim)
 
 > Electromagnetic simulation for photonics and electronics, powered by [GDSFactory+](https://gdsfactory.com)
 
@@ -12,11 +14,12 @@ with minimal boilerplate.
 
 ## Solvers
 
-| Module        | Solver                                      | Method | Use Case                                               |
-| ------------- | ------------------------------------------- | ------ | ------------------------------------------------------ |
-| `gsim.fdtd`   | GDSFactory FDTD                             | FDTD   | PDK-native mesh and runtime configuration generation   |
-| `gsim.palace` | [Palace](https://awslabs.github.io/palace/) | FEM    | RF/microwave, impedance extraction, driven simulations |
-| `gsim.meep`   | [Meep](https://meep.readthedocs.io/)        | FDTD   | Photonic components, S-parameters, mode propagation    |
+| Module         | Solver                                                          | Method | Use Case                                               |
+| -------------- | --------------------------------------------------------------- | ------ | ------------------------------------------------------ |
+| `gsim.fdtd`    | GDSFactory FDTD                                                 | FDTD   | PDK-native mesh and runtime configuration generation   |
+| `gsim.palace`  | [Palace](https://awslabs.github.io/palace/)                     | FEM    | RF/microwave, impedance extraction, driven simulations |
+| `gsim.meep`    | [Meep](https://meep.readthedocs.io/)                            | FDTD   | Photonic components, S-parameters, mode propagation    |
+| `gsim.thermal` | [femwell](https://helgegehring.github.io/femwell/) + scikit-fem | 2D FEM | Thermo-optic heaters: P_π, switching time, crosstalk   |
 
 ## Features
 
@@ -32,11 +35,15 @@ with minimal boilerplate.
 pip install gsim
 ```
 
-For local Palace execution on Linux x86_64, install the optional prebuilt binary separately:
+The thermal solver needs the `femwell` extra:
 
 ```bash
-pip install "palacetoolkit-palace-cpu @ https://github.com/EpsilonForge/PalaceToolkit/releases/download/palace-cpu-v0.1.2/palacetoolkit_palace_cpu-0.1.0-py3-none-linux_x86_64.whl"
+pip install "gsim[femwell]"
 ```
+
+For local Palace execution on Linux x86_64, gsim can auto-download and cache a prebuilt Palace CPU binary on first use.
+No additional package installation is required. If you prefer to supply a binary yourself, set `PALACE_BIN` (path to an
+executable) or put `palace` on your `PATH`; a Palace SIF image may be given via `PALACE_SIF` for Apptainer-based runs.
 
 For development (requires [uv](https://docs.astral.sh/uv/)):
 
