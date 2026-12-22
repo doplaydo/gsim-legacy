@@ -10,6 +10,8 @@ Photonic FDTD and RF/microwave simulation for GDSFactory, powered by [GDSFactory
 | **Palace** (`gsim.palace`)        | **Established.** FEM simulations for RF and microwave devices.                    |
 | **Meep** (`gsim.meep`)            | **Supported.** Photonic workflows that are not yet available in GDSFactory FDTD.  |
 
+New to gsim, or not sure which solver fits your question? The [Simulation guide](guide/index.md) is organised by task.
+
 ## Photonic FDTD
 
 **GDSFactory FDTD (`gsim.fdtd`) is the primary engine for new photonic simulations.** Meep (`gsim.meep`) remains
@@ -110,11 +112,12 @@ start small; use `"default"` or `"fine"` once the geometry is right.
 pip install gsim
 ```
 
-Two optional extras bring in the solvers behind `gsim.tcad` and `gsim.femwell`:
+Optional extras bring in the solvers behind `gsim.tcad` and `gsim.femwell`, and the Quantum PDK used by the QPDK notebooks:
 
 ```bash
 pip install "gsim[tcad]"     # DEVSIM, for the charge-transport solver
 pip install "gsim[femwell]"  # femwell and scikit-fem, for the mode solver
+pip install "gsim[qpdk]"     # qpdk 0.4.x, for the nbs/palace_qpdk_* notebooks
 ```
 
 ## API guides

@@ -141,6 +141,38 @@ def test_default_slice_stays_at_layout_midpoint_with_asymmetric_padding(
     assert positions == pytest.approx([0, 0.3])
 
 
+@pytest.mark.parametrize("patterned", [False, True], ids=["marker", "material"])
+def test_only_blanket_overhang_can_be_ignored_at_guided_faces(
+    tmp_path, fdtd_pdk_module, patterned
+):
+    module = fdtd_pdk_module
+    module.PDK.layer_stack.layers["buried_oxide"].background = True
+    component = module.PDK.get_component("straight").copy()
+    layer = (2, 0) if patterned else (9, 0)
+    component.add_polygon(
+        [(-0.2, -0.1), (2.2, -0.1), (2.2, 0.1), (-0.2, 0.1)], layer=layer
+    )
+    simulation = fdtd.Simulation(pdk=module)
+    simulation.source(port="o1")
+    simulation.geometry(component, mesh_size_nm=700)
+
+    if patterned:
+        with pytest.raises(
+            fdtd.FDTDGeometryError, match="not on the background domain face"
+        ):
+            simulation.write(tmp_path)
+        return
+
+    artifacts = simulation.write(tmp_path)
+    config = json.loads(artifacts.config_path.read_text())
+    mesh = meshio.read(artifacts.mesh_path)
+    bounds = config["grid"]["non_pml_bounds"]
+    assert (bounds["min"][0], bounds["max"][0]) == pytest.approx((0, 2000))
+    oxide = _group_points(mesh, "buried_oxide")
+    assert (oxide[:, 0].min(), oxide[:, 0].max()) == pytest.approx((0, 2000))
+    assert {"port_o1", "port_o2"} <= mesh.field_data.keys()
+
+
 @pytest.mark.parametrize("z_bounds", [(-1.5, 0.5), (-0.5, 0.1), (-2.5, 1.2)])
 def test_blanket_mesh_fills_padding_and_clips_each_vertical_band(
     tmp_path, blanket_pdk, z_bounds
@@ -261,16 +293,7 @@ def test_merged_fiber_medium_samples_film_in_lateral_padding(tmp_path, blanket_p
     )
 
 
-@pytest.mark.parametrize("angle", [-10, 0, 10])
-@pytest.mark.parametrize("reference", [0, 0.5, 1])
-@pytest.mark.parametrize("axis", ["x", "y"])
-def test_one_explicit_axis_keeps_automatic_layout_bounds(
-    tmp_path,
-    blanket_pdk,
-    angle,
-    reference,
-    axis,
-):
+def _single_axis_simulation(blanket_pdk, *, angle, reference, axis):
     levels = blanket_pdk.PDK.layer_stack.layers
     levels["core"].sidewall_angle = 0
     for name in ("substrate", "box", "clad"):
@@ -291,13 +314,35 @@ def test_one_explicit_axis_keeps_automatic_layout_bounds(
     simulation.geometry("straight", mesh_size_nm=700)
     expected_low = [0, -650 if axis == "x" else -800, -1500]
     expected_high = [2000, 950 if axis == "x" else 1200, 500]
-    for index in range(2):
-        artifacts = simulation.write(tmp_path / str(index))
-        mesh = meshio.read(artifacts.mesh_path)
-        assert mesh.points.min(axis=0) == pytest.approx(expected_low)
-        assert mesh.points.max(axis=0) == pytest.approx(expected_high)
-        for name, thickness in (("substrate", 0.5), ("box", 1), ("clad", 0.5)):
-            width = (expected_high[1] - expected_low[1]) / 1000
-            assert _group_volume(mesh, name) == pytest.approx(
-                2 * width * thickness * 1e9
-            )
+    return simulation, expected_low, expected_high
+
+
+def _assert_blanket_domain(mesh_path, low, high):
+    mesh = meshio.read(mesh_path)
+    assert mesh.points.min(axis=0) == pytest.approx(low)
+    assert mesh.points.max(axis=0) == pytest.approx(high)
+    width_um = (high[1] - low[1]) / 1000
+    for name, thickness_um in (("substrate", 0.5), ("box", 1), ("clad", 0.5)):
+        assert _group_volume(mesh, name) == pytest.approx(
+            2 * width_um * thickness_um * 1e9
+        )
+
+
+@pytest.mark.parametrize("angle", [-10, 0, 10])
+@pytest.mark.parametrize("reference", [0, 0.5, 1])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_one_explicit_axis_keeps_automatic_layout_bounds(
+    tmp_path, blanket_pdk, angle, reference, axis
+):
+    simulation, low, high = _single_axis_simulation(
+        blanket_pdk, angle=angle, reference=reference, axis=axis
+    )
+    _assert_blanket_domain(simulation.write(tmp_path).mesh_path, low, high)
+
+
+def test_repeated_export_keeps_automatic_layout_bounds(tmp_path, blanket_pdk):
+    simulation, low, high = _single_axis_simulation(
+        blanket_pdk, angle=-10, reference=0.5, axis="x"
+    )
+    for folder in ("first", "second"):
+        _assert_blanket_domain(simulation.write(tmp_path / folder).mesh_path, low, high)

@@ -127,7 +127,18 @@ def estimate_monitor_memory(
     for name, port in config.geometry.ports.items():
         bounds = port_bounds_nm[name]
         axis = next(index for index, normal in enumerate(port.normal) if normal)
-        padding = min(64, max(8, math.ceil(1.5 * max(sweep) / cell_size)))
+        # A port's own padding replaces the source's; the solver default is 1.5.
+        padding_wavelengths = next(
+            (
+                mode.window_padding_wavelengths
+                for mode in (port.mode, config.excitation.mode)
+                if mode is not None and mode.window_padding_wavelengths is not None
+            ),
+            1.5,
+        )
+        padding = min(
+            64, max(8, math.ceil(padding_wavelengths * max(sweep) / cell_size))
+        )
         pixels = 1
         for index in range(3):
             if index == axis:
