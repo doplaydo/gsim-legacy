@@ -853,6 +853,11 @@ def generate_palace_config(
     # silicon at 1550 nm) rather than the RF constant values.
     stack_materials = stack.materials
     section_axis: str | None = None
+    if simulation_type in {"electrostatic", "electrostatics"} and cross_section_axis:
+        # A 2D electrostatic section is meshed in um; its tensors are written
+        # in the axes of the section mesh.
+        section_axis = cross_section_axis
+        cast(dict[str, Any], config["Model"])["Lc"] = 1.0
     if driven_config is not None:
         from gsim.palace.materials import resolve_palace_materials_at_frequency
 
@@ -1077,6 +1082,11 @@ def generate_palace_config(
                 ):
                     attrs.extend(via_pgs)
                     vias_on_terminal.add(via_name)
+            if not attrs:
+                raise ValueError(
+                    f"Terminal '{terminal.name}' has no surfaces to drive: layer "
+                    f"'{terminal.layer}' has no conductor or via faces in the mesh."
+                )
 
             assigned_pgs.update(attrs)
             terminal_entries.append(
@@ -1678,8 +1688,9 @@ def write_config(
             ``None`` (the default) means ``"conductivity"``.
         mode_postprocessing: A boundary-mode run's voltage and impedance paths,
             written as ``Boundaries.Postprocessing``
-        cross_section_axis: Normal axis of a boundary-mode cross-section; the
-            material tensors are written in the frame of its 2D mesh
+        cross_section_axis: Normal axis of a 2D cross-section; the material
+            tensors are written in the frame of its 2D mesh. ``None`` (the
+            default) takes the axis that the mesh was made with.
         resolved_terminals: Electrostatic terminals resolved to nets, for a
             mesh with one physical group per net
         magnetostatic_config: Optional MagnetostaticConfig for the
@@ -1701,6 +1712,8 @@ def write_config(
         raise ValueError(
             "MeshResult has no groups data. Was it generated with write_config=False?"
         )
+    if cross_section_axis is None:
+        cross_section_axis = mesh_result.cross_section_axis
 
     config_path = generate_palace_config(
         groups=mesh_result.groups,

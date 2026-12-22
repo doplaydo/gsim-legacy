@@ -517,6 +517,15 @@ iteration count. Repeated indices retain the mesh-pass order. The ratio is a
 linear convergence measure, not a capacitance error bound. Without a zero
 initial guess it need not be relative to the right-hand side.
 
+The existing Gmsh pipeline supports zero-thickness conductor sheets. Use
+`sim.mesh(planar_conductors=True)` to flatten finite-thickness conductors too.
+Disconnected electrodes on one layer remain separate nets, and unassigned
+conductors, including a surrounding ground frame with holes, can stay grounded.
+
+Background substrate boxes follow the component footprint. An airbox margin
+expands air only. If the substrate should extend beyond the metal, include its
+outline on a dielectric layer declared in the stack.
+
 An `ElectrostaticSim` terminal selects conductors by connected net, by region or by
 layer. A net is the metal that touches on one layer plus the metal that vias join on
 other layers, so two electrodes on one layer are two nets (see `sim.nets()`).
@@ -575,6 +584,52 @@ cap.pairs()  # every pair and every terminal-to-ground value, as a table
 - **Reading the results.** `cap.between(a, b)` is the capacitance between two
   electrodes and `cap.to_ground(a)` the one to ground; `cap.pairs()` lists both kinds
   apart. If no conductor is grounded, `to_ground` comes out near zero.
+
+### Capacitance of a uniform line from a 2D section
+
+For a uniform line, select an x or y plane before meshing. gsim then solves a 2D
+electrostatic problem on the cut, with the same stack and the same net terminals:
+
+```python
+sim.set_cross_section("x=2")  # or "y=2"; window=(h0, h1) and window_z=(z0, z1) clip it
+sim.mesh(planar_conductors=True, refined_mesh_size=0.4, max_mesh_size=20.0)
+cap = sim.load_capacitance(sim.run())
+farad_for_1um = cap.between("T1", "T2")  # F for 1 um of line
+farad_per_m = farad_for_1um / 1e-6  # F/m
+```
+
+- **Unit.** The config of a section sets the mesh unit to 1 um (`Model.L0 = 1e-6`,
+  `Model.Lc = 1`), so every value that `load_capacitance` returns is in F for
+  1 um of line. Divide by `1e-6` (that is, multiply by 1e6) to get F/m. Multiply the
+  F/m value by the length of the line in m to get its capacitance. The end effects of
+  a finite line are not in this value.
+- **Mesh.** The charge piles up at the edges of a sheet, so the capacitance comes out
+  high on a coarse mesh. For two 4 um strips with a 4 um gap in air, the result is
+  4.1 % above the closed form with `refined_mesh_size=0.2` and order 2, and 0.4 %
+  above it with `0.05` and order 3.
+- **Terminals follow the layout.** Terminals select nets of the full layout, as in 3D.
+  A net that the cut shows as several separate pieces is still one terminal and one
+  physical group. A conductor that is in no terminal follows
+  `set_unassigned_conductors`: grounded by default, or, with `"floating"`, an extra
+  terminal named after its net that `load_capacitance` eliminates.
+- **Conductors.** Sheets (zero thickness) work, also at different heights.
+  Finite-thickness conductors need `planar_conductors=True` and are flattened to
+  sheets at their lower face. Vias raise a `ValueError`.
+- **Window.** `window` (in-plane) and `window_z` (vertical) set the meshed domain
+  exactly. Every terminal must keep a conductor inside it, or `write_config()` raises
+  that the terminal has no surfaces. A sheet that lies on the edge of the window
+  raises a `ValueError` about boundary elements in two groups; keep `window_z` clear
+  of the heights of the sheets.
+- **Refused.** Superconducting layers (`set_superconductor` raises, and a layer put in
+  `sim.superconductors` by hand makes `write_config()` raise), symmetry planes,
+  periodic axes, PEC blocks, `mesh_grading` and `reuse_mesh` with a section.
+- **Resource estimate.** There is no fit for the electrostatic problem, 2D or 3D, so
+  `sim.estimate_resources()` returns an estimate with `available=False` and the reason.
+  The DOF figures that `print_mesh_stats()` prints count the triangles of the 2D mesh,
+  not its line and point elements.
+- **Solver log.** The config of a section writes the same `Problem.Verbose` as a 3D
+  run, so `load_static_solver_metrics` reads its log as shown above. The parser has
+  been checked against the log of a 3D run only.
 
 ## Capacitance
 

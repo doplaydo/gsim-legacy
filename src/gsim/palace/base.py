@@ -95,6 +95,34 @@ _MIN_DOFS_PER_RANK = 50_000
 _MAX_DIRECT_SOLVE_RANKS = 4
 
 
+def _cell_count(mesh_stats: dict) -> int:
+    """Count the cells that carry the unknowns of a mesh.
+
+    A 3D mesh has tetrahedra in ``elements`` next to its surface, line and
+    point elements, and the heuristics below take ``elements`` as it is. A 2D
+    mesh has none: its unknowns live on the triangles, so the line elements of
+    the conductors and of the boundary and its points must not be counted.
+
+    Args:
+        mesh_stats: Mesh statistics. ``elements_by_type`` names the Gmsh
+            element types; without it every element is counted.
+
+    Returns:
+        The number of triangles and quadrangles of a 2D mesh, otherwise the
+        number of elements.
+    """
+    elements = int(mesh_stats.get("elements") or 0)
+    by_type = mesh_stats.get("elements_by_type")
+    if mesh_stats.get("tetrahedra") or not by_type:
+        return elements
+    cells = sum(
+        int(count)
+        for name, count in by_type.items()
+        if str(name).startswith(("Triangle", "Quadrangle"))
+    )
+    return cells or elements
+
+
 def _estimate_dofs(mesh_stats: dict) -> int | None:
     """Estimate total unknowns from mesh statistics.
 
@@ -103,7 +131,7 @@ def _estimate_dofs(mesh_stats: dict) -> int | None:
     """
     if not mesh_stats:
         return None
-    elements = mesh_stats.get("elements") or 0
+    elements = _cell_count(mesh_stats)
     if not elements:
         return None
     is_3d = bool(mesh_stats.get("tetrahedra"))
@@ -2417,9 +2445,12 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 print(line)  # noqa: T201
 
         if elements and not tets:
+            # A 2D mesh holds its unknowns on the triangles, not on the line
+            # and point elements of its boundaries.
+            cells = _cell_count(stats)
             p = 2
-            nd_dofs_est = elements * p * (p + 1)
-            h1_dofs_est = elements * (p + 1) * (p + 2) // 2
+            nd_dofs_est = cells * p * (p + 1)
+            h1_dofs_est = cells * (p + 1) * (p + 2) // 2
             print(f"  Est. ND-space DOFs (order {p}):  ~{nd_dofs_est:,}")  # noqa: T201
             print(f"  Est. H1-space DOFs (order {p}):  ~{h1_dofs_est:,}")  # noqa: T201
             print(f"  Est. total DOFs:                  ~{nd_dofs_est + h1_dofs_est:,}")  # noqa: T201
