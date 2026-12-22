@@ -470,11 +470,14 @@ def _sheet_contacts(boundaries: dict, mesh_path: Path) -> dict[int, int]:
     conductor_attributes = set(boundaries.get("PEC", {}).get("Attributes", []))
     for boundary in boundaries.get("Conductivity", []):
         conductor_attributes.update(boundary.get("Attributes", []))
-    # Sheet impedances move planar conductors from PEC to Impedance. Interface
-    # impedances are included too; that only loosens this contact check.
+    # Impedance attributes are conductors only when they are conductor
+    # surfaces (superconducting layers) or planar sheets (sheet impedances,
+    # named "<layer>_pec" in the mesh); an interface impedance is not one.
+    # The mesh names tell them apart, so they are checked against it below.
+    impedance_attributes: set[int] = set()
     for boundary in boundaries.get("Impedance", []):
-        conductor_attributes.update(boundary.get("Attributes", []))
-    if not conductor_attributes:
+        impedance_attributes.update(boundary.get("Attributes", []))
+    if not conductor_attributes and not impedance_attributes:
         raise ValueError("config.json has no conductor surface attributes")
 
     import gmsh
@@ -496,7 +499,11 @@ def _sheet_contacts(boundaries: dict, mesh_path: Path) -> dict[int, int]:
 
         conductor_nodes: set[int] = set()
         for name, tag in groups.items():
-            if tag in conductor_attributes or name.endswith("_pec"):
+            if (
+                tag in conductor_attributes
+                or name.endswith("_pec")
+                or (tag in impedance_attributes and name.endswith(("_xy", "_z")))
+            ):
                 conductor_nodes.update(nodes(tag))
 
         contacts: dict[int, int] = {}
@@ -668,12 +675,19 @@ def validate_mesh(sim) -> ValidationResult:
             try:
                 config = json.loads(config_path.read_text())
                 boundaries = config.get("Boundaries", {})
+                # A superconducting layer or a sheet impedance is an Impedance
+                # entry, so a chip whose conductors are all of that kind has
+                # no other.
                 has_conductor_bounds = (
                     boundaries.get("Conductivity")
                     or boundaries.get("PEC")
                     or boundaries.get("Terminal")
                     or boundaries.get("Ground")
                     or (has_pec and boundaries.get("Impedance"))
+                    or (
+                        getattr(sim, "superconductors", None)
+                        and boundaries.get("Impedance")
+                    )
                 )
                 if not has_conductor_bounds and not has_shaped_dielectrics:
                     errors.append("config.json has no Conductivity or PEC boundaries.")

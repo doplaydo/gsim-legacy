@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from gsim.common.config import MutableModel as _MutableModel
+from gsim.common.geometry import PortZBounds
 from gsim.fdtd.domain import Padding, padding_pair, warn_legacy_clipping
 from gsim.fdtd.field_requests import Fields
 from gsim.fdtd.mode_selection import ModeSelection
@@ -160,6 +161,12 @@ class Source(_FiniteModel):
     wavelength_span_um: float = Field(default=0.1, ge=0)
     num_wavelengths: int = Field(default=101, ge=1)
     amplitude: float = 1.0
+    port_modes: dict[str, ModeSelection] = Field(default_factory=dict)
+    """Guided port name -> the mode that port reads (any source type).
+
+    Without an entry a port reads the source's mode, or the fundamental mode
+    when the source selects none (a Gaussian beam, a vertical port, a dipole).
+    """
 
     @model_validator(mode="after")
     def validate_spectrum(self) -> Self:
@@ -181,7 +188,23 @@ class Source(_FiniteModel):
 
 
 class PortSource(Source):
-    """Excite an explicitly selected PDK port."""
+    """Excite an explicitly selected PDK port.
+
+    ``mode`` selects the guided mode injected at ``port``, and every guided
+    port reads that mode unless ``port_modes`` names it. ``port_modes`` maps a
+    guided port name to the mode that port reads, for mode conversion: inject
+    TE at ``o1`` and read TM at ``o2`` with::
+
+        sim.source(
+            port="o1",
+            mode={"kind": "te_like", "te_axis": "y"},
+            port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
+        )
+
+    A ``te_axis`` given for a port must be transverse to that port. Results
+    keep the ``S(receive, source)`` names, so ``S(o2,o1)`` here is the TE to TM
+    entry; the key does not record the modes.
+    """
 
     type: Literal["port"] = "port"
     port: str | None = Field(default=None, min_length=1)
@@ -368,10 +391,15 @@ class Domain(_FiniteModel):
         default=None,
         description="Optional physical Y-domain bounds in micrometers.",
     )
-    z_bounds: tuple[float, float] | None = Field(
+    z_bounds: tuple[float, float] | PortZBounds | None = Field(
         default=None,
-        description="Optional physical Z-domain bounds in micrometers.",
+        description="Physical Z bounds in micrometers or a port-based window.",
     )
+
+    @property
+    def explicit_z_bounds(self) -> tuple[float, float] | None:
+        """Return the numeric Z bounds when a fixed window was supplied."""
+        return self.z_bounds if isinstance(self.z_bounds, tuple) else None
 
     @field_validator("clip_geometry", mode="before")
     @classmethod
@@ -413,11 +441,11 @@ class Domain(_FiniteModel):
     @field_validator("x_bounds", "y_bounds", "z_bounds")
     @classmethod
     def validate_axis_bounds(
-        cls, value: tuple[float, float] | None
-    ) -> tuple[float, float] | None:
+        cls, value: tuple[float, float] | PortZBounds | None
+    ) -> tuple[float, float] | PortZBounds | None:
         """Require finite, strictly ordered explicit domain bounds."""
-        if value is None:
-            return None
+        if value is None or isinstance(value, PortZBounds):
+            return value
         lower, upper = value
         if not isfinite(lower) or not isfinite(upper):
             raise ValueError("domain bounds must be finite")
@@ -481,6 +509,7 @@ __all__ = [
     "Monitors",
     "PlaneMonitor",
     "PortSource",
+    "PortZBounds",
     "SignedAxis",
     "Solver",
     "Source",

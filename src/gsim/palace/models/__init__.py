@@ -17,6 +17,7 @@ Submodules:
 
 from __future__ import annotations
 
+from gsim.palace._superconductor import SuperconductorConfig
 from gsim.palace.models.cross_section import (
     ContactSpec,
     CrossSectionPlaneConfig,
@@ -87,6 +88,7 @@ __all__ = [
     "SheetImpedanceConfig",
     "SimulationResult",
     "SolverConfig",
+    "SuperconductorConfig",
     "SymmetryPlaneConfig",
     "TerminalConfig",
     "TransientConfig",

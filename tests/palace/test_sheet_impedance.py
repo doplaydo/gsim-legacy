@@ -25,6 +25,7 @@ from gsim.palace import (
     ElectrostaticSim,
     MagnetostaticSim,
 )
+from gsim.palace._superconductor import SuperconductorConfig, sheet_inductance
 from gsim.palace.mesh.config_generator import generate_palace_config
 from gsim.palace.models import (
     DrivenConfig,
@@ -97,6 +98,7 @@ def _generate(
     stack=None,
     ports=None,
     driven=None,
+    superconductors=None,
 ):
     config_path = generate_palace_config(
         groups=groups,
@@ -110,6 +112,7 @@ def _generate(
         absorbing_boundary=True,
         sheet_impedances=sheets,
         driven_config=driven,
+        superconductors=superconductors,
     )
     return json.loads(config_path.read_text())
 
@@ -224,12 +227,15 @@ def _wave_ports() -> list[PalacePort]:
 
 
 class TestWavePorts:
+    # A driven run without a DrivenConfig uses the "inherit" policy, so the
+    # tests of the "pec" policy pass it.
     def test_sheets_stay_out_of_waveport_pec(self, tmp_path):
         config = _generate(
             tmp_path,
             _wave_port_groups(),
             sheets=_sheets(inductance=LS),
             ports=_wave_ports(),
+            driven=DrivenConfig(waveport_boundary="pec"),
         )
         boundaries = config["Boundaries"]
         assert boundaries["Impedance"] == [{"Attributes": [9], "Ls": LS}]
@@ -247,6 +253,7 @@ class TestWavePorts:
             model_name="palace",
             fmax=100e9,
             simulation_type="driven",
+            driven_config=DrivenConfig(waveport_boundary="pec"),
             absorbing_boundary=True,
             sheet_impedances=_sheets(inductance=LS),
             impedance_boundaries=[
@@ -265,6 +272,7 @@ class TestWavePorts:
             groups,
             sheets=_sheets(inductance=LS),
             ports=_wave_ports(),
+            driven=DrivenConfig(waveport_boundary="pec"),
         )
         assert "WavePortPEC" not in config["Boundaries"]
 
@@ -350,6 +358,91 @@ class TestErrors:
                 _groups(),
                 sheets=_sheets(inductance=LS),
                 simulation_type="magnetostatic",
+            )
+
+
+def _two_films_stack() -> LayerStack:
+    """The stack of ``_stack`` plus a second zero-thickness film, ``film``."""
+    stack = _stack()
+    stack.layers["film"] = Layer(
+        name="film",
+        gds_layer=(4, 0),
+        zmin=0.0,
+        zmax=0.0,
+        thickness=0.0,
+        material="niobium",
+        layer_type="conductor",
+    )
+    return stack
+
+
+def _two_films_groups() -> dict:
+    return _groups(
+        pec_surfaces={
+            "sc": {"phys_group": 9},
+            "film": {"phys_group": 10},
+            "pec_block_0": {"phys_group": 11},
+        }
+    )
+
+
+class TestWithSuperconductors:
+    """``set_superconductor`` and ``add_sheet_impedance`` on different layers."""
+
+    LAMBDA_UM = 0.1
+    THICKNESS_UM = 0.1
+
+    @pytest.mark.parametrize("simulation_type", ["driven", "eigenmode"])
+    def test_each_attribute_is_in_one_boundary_block(self, tmp_path, simulation_type):
+        config = _generate(
+            tmp_path,
+            _two_films_groups(),
+            sheets=_sheets(inductance=LS),  # layer "sc"
+            superconductors={
+                "film": SuperconductorConfig(
+                    london_depth=self.LAMBDA_UM, thickness=self.THICKNESS_UM
+                )
+            },
+            simulation_type=simulation_type,
+            stack=_two_films_stack(),
+        )
+        boundaries = config["Boundaries"]
+        film_ls = sheet_inductance(self.LAMBDA_UM, self.THICKNESS_UM)
+        assert boundaries["Impedance"] == [
+            {"Attributes": [9], "Ls": LS},
+            {"Attributes": [10], "Ls": film_ls},
+        ]
+        assert boundaries["PEC"] == {"Attributes": [11]}
+        assert [e["Attributes"] for e in boundaries["Conductivity"]] == [[4], [5]]
+        attributes = _all_attributes(boundaries)
+        assert len(attributes) == len(set(attributes))
+
+    def test_same_layer_is_refused_by_name(self, tmp_path):
+        with pytest.raises(ValueError, match="'sc'") as error:
+            _generate(
+                tmp_path,
+                _groups(),
+                sheets=_sheets(inductance=LS),
+                superconductors={"sc": SuperconductorConfig(london_depth=0.1)},
+                stack=_stack(thickness=0.1),
+            )
+        message = str(error.value)
+        assert "set_superconductor()" in message
+        assert "add_sheet_impedance()" in message
+
+    def test_same_layer_is_refused_on_a_thick_shell_too(self, tmp_path):
+        """The volume error of the sheet must not hide the clearer one."""
+        groups = _groups(
+            pec_surfaces={"pec_block_0": {"phys_group": 11}},
+            conductor_surfaces={"sc_xy": {"phys_group": 4}, "sc_z": {"phys_group": 5}},
+        )
+        with pytest.raises(ValueError, match="set_superconductor"):
+            _generate(
+                tmp_path,
+                groups,
+                sheets=_sheets(inductance=LS),
+                superconductors={"sc": SuperconductorConfig(london_depth=0.1)},
+                stack=_stack(thickness=0.1),
             )
 
 
@@ -550,3 +643,77 @@ class TestMeshedDriven:
         planar_sim.add_sheet_impedance("metal1", inductance=2 * LS)
         second = planar_sim.write_config().read_bytes()
         assert first != second
+
+
+@pytest.fixture
+def planar_sim_clean(planar_sim):
+    """The shared planar sim, with no sheet impedance or superconductor around it."""
+    planar_sim._sheet_impedances.clear()
+    planar_sim.superconductors.clear()
+    yield planar_sim
+    planar_sim._sheet_impedances.clear()
+    planar_sim.superconductors.clear()
+
+
+def test_lumped_ports_still_touch_a_sheet_impedance_conductor(planar_sim_clean):
+    """Impedance sheets count as conductors in the port contact check."""
+    from gsim.palace.mesh.validation import check_lumped_port_contact
+
+    planar_sim_clean.add_sheet_impedance("metal1", inductance=LS)
+    config_path = planar_sim_clean.write_config()
+    contacts = check_lumped_port_contact(config_path.parent)
+    assert contacts
+    assert all(count > 0 for count in contacts.values())
+
+
+class TestSameLayerOnAMeshedSim:
+    """A layer takes ``add_sheet_impedance`` or ``set_superconductor``, not both."""
+
+    @staticmethod
+    def _calls(sim):
+        return {
+            "sheet": lambda: sim.add_sheet_impedance("metal1", inductance=LS),
+            "superconductor": lambda: sim.set_superconductor(
+                "metal1", london_depth=0.1
+            ),
+        }
+
+    @pytest.mark.parametrize(
+        "order", [("sheet", "superconductor"), ("superconductor", "sheet")]
+    )
+    def test_refused_when_the_config_is_written_whatever_the_order(
+        self, planar_sim_clean, order
+    ):
+        calls = self._calls(planar_sim_clean)
+        for name in order:
+            calls[name]()  # neither call raises: the check is at write_config
+        with pytest.raises(ValueError, match="'metal1'") as error:
+            planar_sim_clean.write_config()
+        message = str(error.value)
+        assert "set_superconductor()" in message
+        assert "add_sheet_impedance()" in message
+
+    def test_dropping_the_superconductor_leaves_the_sheet_impedance(
+        self, planar_sim_clean
+    ):
+        for call in self._calls(planar_sim_clean).values():
+            call()
+        planar_sim_clean.superconductors.pop("metal1")
+        config = json.loads(planar_sim_clean.write_config().read_text())
+        (entry,) = config["Boundaries"]["Impedance"]
+        assert entry["Ls"] == LS
+        assert "Rs" not in entry
+
+    def test_dropping_the_sheet_impedance_leaves_the_superconductor(
+        self, planar_sim_clean
+    ):
+        for call in self._calls(planar_sim_clean).values():
+            call()
+        planar_sim_clean._sheet_impedances.pop("metal1")
+        config = json.loads(planar_sim_clean.write_config().read_text())
+        (entry,) = config["Boundaries"]["Impedance"]
+        layer = planar_sim_clean._resolve_stack().layers["metal1"]
+        # A planar sheet takes the sheet value, with the stack's thickness.
+        assert entry["Ls"] == pytest.approx(
+            sheet_inductance(0.1, layer.zmax - layer.zmin)
+        )

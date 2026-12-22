@@ -171,7 +171,13 @@ def _quantity_label(quantity: str) -> str:
 
 
 class SParameterResults(_TraceCollection):
-    """One S-matrix column from an eigenmode-source simulation."""
+    """One S-matrix column from an eigenmode-source simulation.
+
+    Keys name ports only, never modes. When ``PortSource.port_modes`` makes an
+    output port read a different mode from the one injected (for example TE in
+    at ``o1``, TM out at ``o2``), ``S(o2,o1)`` is that mode-converted entry; the
+    modes are in the submitted ``config.json``, not in the key.
+    """
 
     def __getitem__(self, key: str | tuple[str, str]) -> ComplexTrace:
         """Return one trace by tuple key or ``S(receive,source)`` string."""
@@ -581,6 +587,11 @@ def s_matrix(
 
     Phases are referenced where the solver's port monitors sit; gsim does not
     de-embed them.
+
+    The matrix has one row and column per port name and does not record modes.
+    Results from runs with different ``PortSource.mode`` or ``port_modes`` settings
+    mix mode conventions in one entry set, so assemble only runs that read the
+    same modes, or keep mode-converted columns out of the matrix.
 
     Args:
         results: One result or a sequence, all with the same ports and wavelengths.

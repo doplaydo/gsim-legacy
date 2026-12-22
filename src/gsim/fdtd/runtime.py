@@ -36,6 +36,7 @@ from gsim.fdtd.monitor_bounds import monitor_region_nm
 if TYPE_CHECKING:
     from gsim.common.pdk import ResolvedPassivePcell
     from gsim.fdtd.api import Domain, Materials, Monitors, Solver, SourceType
+    from gsim.fdtd.mode_selection import ModeSelection
 
 
 def _scale_vector(vector: Vector3, factor: float) -> Vector3:
@@ -95,18 +96,18 @@ class RuntimeConfigMixin:
             padding_z=self.domain.padding_z,
             x_bounds=self.domain.x_bounds,
             y_bounds=self.domain.y_bounds,
-            z_bounds=self.domain.z_bounds,
+            z_bounds=self.domain.explicit_z_bounds,
             clip_geometry=self.domain.clip_geometry,
         )
 
     def _validate_explicit_domain_contents(self) -> None:
-        """Require source regions and fiber foci to fit explicit axis bounds."""
-        explicit_bounds = (
+        """Require source regions and fiber foci to fit selected axis bounds."""
+        bounded_axes = (
             self.domain.x_bounds,
             self.domain.y_bounds,
-            self.domain.z_bounds,
+            self.domain.explicit_z_bounds or self.resolved.port_z_bounds,
         )
-        if all(bounds is None for bounds in explicit_bounds):
+        if all(bounds is None for bounds in bounded_axes):
             return
         domain_bounds_nm = self._background_bounds_nm()
         regions: list[
@@ -153,7 +154,7 @@ class RuntimeConfigMixin:
 
         for label, region_min, region_max in regions:
             for axis, (axis_name, requested_bounds) in enumerate(
-                zip(("x", "y", "z"), explicit_bounds, strict=True)
+                zip(("x", "y", "z"), bounded_axes, strict=True)
             ):
                 if requested_bounds is None:
                     continue
@@ -204,6 +205,28 @@ class RuntimeConfigMixin:
             round(vector[1], 12),
             round(vector[2], 12),
         )
+
+    def _output_port_modes(self) -> dict[str, ModeSelection]:
+        """Validate and return the per-port receiver modes of any source.
+
+        A port source that is guided, a vertical port (Gaussian beam), a Gaussian
+        beam or a dipole can all be read in a chosen mode at a guided output port.
+        """
+        port_modes = getattr(self.source, "port_modes", None)
+        if not port_modes:
+            return {}
+        for name in port_modes:
+            port = self.resolved.ports.get(name)
+            if port is None:
+                raise FDTDConfigError(
+                    f"port_modes port {name!r} is not present on the component."
+                )
+            if port.is_vertical:
+                raise FDTDConfigError(
+                    f"port_modes port {name!r} is vertical; "
+                    "an output mode requires a guided PDK port."
+                )
+        return dict(port_modes)
 
     def _vertical_port_configs(
         self, material_snapshots: Mapping[str, MaterialSnapshot]
@@ -442,6 +465,7 @@ class RuntimeConfigMixin:
     ) -> FDTDConfig:
         """Build and cross-validate the runtime configuration."""
         excitation, monitors = self._runtime_excitation(material_snapshots)
+        port_modes = self._output_port_modes()
         try:
             return build_fdtd_config(
                 manifest,
@@ -459,6 +483,7 @@ class RuntimeConfigMixin:
                 excitation=excitation,
                 monitors=monitors,
                 dispersion=self.materials.dispersion,
+                port_modes=port_modes,
             )
         except ValidationError as error:
             raise FDTDConfigError(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from gsim.common.geometry import PortZBounds
 from gsim.common.pdk import ResolvedPassivePcell, resolve_passive_pcell
 from gsim.fdtd.domain import background_bounds_nm
 from gsim.fdtd.mesh_geometry import UM_TO_NM
@@ -27,7 +28,11 @@ def resolve_domain_geometry(
         "settings": geometry.settings,
         "wavelength_um": wavelength_um,
         "port_layer_map": geometry.port_layer_map,
-        "z_bounds": domain.z_bounds if domain.clip_geometry else None,
+        "z_bounds": (
+            domain.z_bounds
+            if domain.clip_geometry or isinstance(domain.z_bounds, PortZBounds)
+            else None
+        ),
         "x_bounds": domain.x_bounds if domain.clip_geometry else None,
         "y_bounds": domain.y_bounds if domain.clip_geometry else None,
     }
@@ -46,11 +51,12 @@ def resolve_domain_geometry(
         padding_z=domain.padding_z,
         x_bounds=domain.x_bounds,
         y_bounds=domain.y_bounds,
-        z_bounds=domain.z_bounds,
+        z_bounds=domain.explicit_z_bounds,
         clip_geometry=domain.clip_geometry,
     )
     options.update(
         settings=None,
+        z_bounds=resolved.port_z_bounds or options["z_bounds"],
         x_bounds=(bounds[0] / UM_TO_NM, bounds[3] / UM_TO_NM),
         y_bounds=(bounds[1] / UM_TO_NM, bounds[4] / UM_TO_NM),
     )
@@ -61,4 +67,6 @@ def resolve_domain_geometry(
         (*resolved.bounds[0][:2], expanded.bounds[0][2]),
         (*resolved.bounds[1][:2], expanded.bounds[1][2]),
     )
-    return replace(expanded, layout_bounds=layout_bounds)
+    return replace(
+        expanded, layout_bounds=layout_bounds, port_z_bounds=resolved.port_z_bounds
+    )

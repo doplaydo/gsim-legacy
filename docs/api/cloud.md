@@ -5,7 +5,31 @@ Submit simulations, inspect job status, and load results through [`gsim.gcloud`]
 - [`run_simulation`][gsim.gcloud.run_simulation]
 - [`get_status`][gsim.gcloud.get_status]
 - [`wait_for_results`][gsim.gcloud.wait_for_results]
+- [`wait_for_outcomes`][gsim.gcloud.wait_for_outcomes]
+- [`JobOutcome`][gsim.gcloud.JobOutcome]
 - [`RunResult`][gsim.gcloud.RunResult]
+
+## Waiting on a batch of jobs
+
+`wait_for_results(id1, id2, ...)` returns a list of results, but raises if any job
+failed. To get one outcome per job instead, use `wait_for_outcomes()`. It returns a
+`dict` of `JobOutcome` in input order and never raises for a failed job:
+
+```python
+outcomes = gsim.wait_for_outcomes(job_ids, verbose="status")
+for job_id, outcome in outcomes.items():
+    if outcome.error is None:
+        print(job_id, outcome.result_dir)  # outcome.result is the parsed result
+    else:
+        print(job_id, outcome.status, outcome.error)
+```
+
+Each `JobOutcome` has `job_id`, `status` (`"completed"` or `"failed"`), `result`,
+`result_dir` and `error`. For a failed job, `error` holds the failure reason and the
+tail of its log when one could be downloaded. Every completed job is downloaded once;
+if that download (or the result parser) fails, the job keeps status `"completed"`,
+`result` is `None`, and the exception is reported in `error`. `wait_for_results()`
+downloads each job once as well, then raises the error of the first failed job.
 
 ## Sizing metadata
 
@@ -63,6 +87,13 @@ Contact support for the current supported capacity if your model exceeds it.
 Inspect `sim.mesh()`'s **Estimated Field DOFs**, or
 `result.metadata["mesh"]["field_dofs"]["estimated_field_dofs"]`, before submission.
 The estimate uses the configured field order, rather than mesh file size alone.
+`sim.estimate_resources()` turns those counts into an expected peak memory and
+solve time for driven and eigenmode runs, and `run()` logs a warning when the memory
+estimate is above the machine memory. Unless you pass `machine_memory_gib=`, that is the
+**default comparison threshold** of 194.55 GiB per node, the largest successful peak in the
+fitted data. It is not the RAM of the tier DataLab selects, so compare the estimate with that
+tier to know whether a job fits; see
+[Estimate memory and time before you submit](../getting_started_palace.md#estimate-memory-and-time-before-you-submit).
 Acceptance is not a memory guarantee: solver settings, mesh preprocessing and
 refinement can change peak memory beyond the sizing estimate.
 

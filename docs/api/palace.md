@@ -299,19 +299,37 @@ provenance checks.
 
 ## Numeric wave-port boundaries
 
-The default `waveport_boundary="pec"` approximates finite conductivity, impedance
-and absorbing boundaries as PEC **inside the port eigenproblem**. Choose
-`"inherit"` to retain those physical conditions when solving the port mode:
+The default `waveport_boundary="inherit"` keeps finite conductivity, impedance
+and absorbing boundaries in the port eigenproblem, so the port mode carries the
+same loss as the 3D line. Choose `"pec"` to approximate those boundaries as PEC
+**inside the port eigenproblem**:
 
 ```python
 from gsim.palace import DrivenSim
 
 sim = DrivenSim()
-sim.set_driven(f=50e9, waveport_boundary="inherit")
+sim.set_driven(f=50e9, waveport_boundary="pec")
 # After geometry/ports are configured and the mesh is generated:
 # config = json.loads(sim.write_config().read_text())
-# "WavePortPEC" not in config["Boundaries"]
+# config["Boundaries"]["WavePortPEC"] lists those attributes
 ```
+
+**Changed in gsim 0.11.0.** Before 0.11.0 the default was `"pec"`. With a lossy
+3D line, a PEC port mode is a small impedance mismatch at each port: on the CPW
+wave-port example it raised the largest reflection over the band to −35 dB,
+against −42 dB with the lossy port solve, while transmission agreed to 0.002 dB (measurements in
+[Wave ports in Palace](../palace_wave_ports.md#4-the-port-eigenproblem-waveport_boundary)).
+Driven wave-port runs with conductivity, impedance or absorbing boundaries are
+affected: their S-parameters, mostly the reflections, change slightly, the
+port solve takes longer (about twice the run time on that example), and their
+configuration differs, so earlier cached cloud results are not reused. To keep
+the old behaviour, pass `waveport_boundary="pec"` to `set_driven()`. Saved
+driven settings that store `"pec"` keep it; saved driven settings written
+before the option existed have no `waveport_boundary` key and now load as
+`"inherit"`, so add `"waveport_boundary": "pec"` to them to keep the old
+results. A driven `write_config()` call without a `DrivenConfig` also uses
+`"inherit"`. Eigenmode runs with wave ports have no driven settings and keep
+the PEC approximation.
 
 Only the generated `Boundaries.WavePortPEC` override changes. The physical 3D
 conductivity, impedance and absorbing boundaries remain identical. Lumped ports
@@ -321,7 +339,7 @@ port fields and solver convergence for the chosen Palace runtime.
 
 The policies differ only when absorbing, conductivity or impedance boundaries
 exist; without these Robin terms, both omit `WavePortPEC`. A later `set_driven()`
-call rebuilds the driven settings, so repeat `waveport_boundary="inherit"` when
+call rebuilds the driven settings, so repeat `waveport_boundary="pec"` when
 updating other sweep options if you want to retain it.
 
 With wave ports, `DrivenSim` makes the outer wall of the 3D domain PEC
@@ -349,6 +367,10 @@ a surface impedance. They are written as a Palace `Impedance` boundary instead o
 `PEC`. Values are per square and written unscaled: `inductance` is the sheet
 inductance in H/sq (`Ls`), and `resistance` is the sheet resistance in ohm/sq
 (`Rs`). Calling it again for the same layer replaces the values.
+
+For a film described by its London depth and thickness use `set_superconductor`
+(next section). `add_sheet_impedance` takes a known `Ls` and `Rs`. A layer cannot
+use both: `write_config()` raises a `ValueError` that names the layer.
 
 The two values are the parallel channels of Palace's `Impedance` boundary, with sheet
 admittance `Y = 1/Rs + 1/(j w Ls)`. They are not the series surface impedance
@@ -405,6 +427,53 @@ value. Earlier versions split an interior sheet into two independent faces, whic
 models a film only when both faces carry the same current. Use Palace 0.19 or
 later for thin films.
 
+## Superconducting layers
+
+`set_superconductor(layer, london_depth=..., thickness=None)` makes a conductor layer superconducting. Lengths are in um. `write_config()`
+then writes a lossless `Boundaries.Impedance` entry with the London surface inductance `Ls` (H per square) on the layer's surfaces, in
+place of its `Conductivity` or `PEC` entry. It applies to driven, eigenmode and boundary-mode simulations; electrostatic and
+magnetostatic ones refuse it. `thickness` defaults to the thickness of the layer in the stack, and a layer with zero thickness in the
+stack needs it. gsim has no table of London depths: use a value from a cited source. The depth in the example is only illustrative.
+
+```python
+import json
+from pathlib import Path
+
+import gdsfactory as gf
+from gsim.palace import DrivenSim
+
+gf.gpdk.PDK.activate()
+layer = gf.gpdk.LAYER.M1
+line = gf.Component()
+for y, width in ((0.0, 10.0), (31.0, 40.0), (-31.0, 40.0)):  # signal, two grounds (gap 6 um)
+    strip = line << gf.c.rectangle((300, width), centered=True, layer=layer)
+    strip.move((0, y))
+for name, x, orientation in (("o1", -150, 180), ("o2", 150, 0)):
+    line.add_port(name=name, center=(x, 0), width=10, orientation=orientation, port_type="electrical", layer=layer)
+
+sim = DrivenSim()
+sim.set_output_dir("superconducting-cpw")
+sim.set_geometry(line)
+sim.set_stack(substrate_thickness=2.0)
+sim.set_airbox(margin_x=0, margin_y=50.0, z_above=100.0, z_below=100.0)
+sim.add_cpw_port("o1", layer="metal1", s_width=10, gap_width=6, length=5.0)
+sim.add_cpw_port("o2", layer="metal1", s_width=10, gap_width=6, length=5.0)
+sim.set_driven(fmin=1e9, fmax=100e9, num_points=5)
+sim.set_superconductor("metal1", london_depth=0.1)  # lambda = 0.1 um, thickness from the stack
+sim.mesh(preset="coarse")
+config = json.loads(Path(sim.write_config()).read_text())  # nothing is solved or submitted
+print(config["Boundaries"]["Impedance"])  # one entry per face group, "Ls" in H per square
+```
+
+The value depends on how the layer is meshed: a planar sheet (`planar_conductors=True`) gets `mu0 (lambda / 2) coth(t / 2 lambda)`, each
+face of a 3D shell or of a 2D boundary-mode conductor gets `mu0 lambda coth(t / 2 lambda)`. Use the sheet for a film no thicker than
+lambda and the shell for a film at least 4 lambda thick; in between, neither is validated. `sim.superconductors.pop("metal1")` makes the
+layer normal metal again. The derivation, the comparison with a quasi-static London reference, the interaction with wave ports and
+what was not verified are on [Conductor models in Palace](../palace_conductors.md#superconducting-layers-london-penetration-depth).
+The same page lists the cloud runs that check the values against Palace.
+
+- [`SuperconductorConfig`][gsim.palace.SuperconductorConfig]
+
 ## Result validation
 
 - [`validation`][gsim.palace.validation]
@@ -436,6 +505,15 @@ Electrostatic simulations keep Palace's own outer condition, so they do not acce
 sim = pa.EigenmodeSim()
 sim.outer_boundary = "pec"  # closed metal box instead of the PMC default
 ```
+
+## Resource estimate
+
+Peak memory and solve time of a driven or eigenmode run, from the generated mesh and `config.json`, before you submit.
+See [Estimate memory and time before you submit](../getting_started_palace.md#estimate-memory-and-time-before-you-submit)
+for what it covers and how accurate it is.
+
+- [`estimate_resources`][gsim.palace.estimate_resources]
+- [`ResourceEstimate`][gsim.palace.ResourceEstimate]
 
 ## Floquet eigenmodes
 
@@ -594,7 +672,8 @@ assert not inductance.problems()
   cancels the first-order wall error. An absorbing wall is refused, since Palace
   ignores it in a magnetostatic solve.
 - **Airbox and mesh.** Keep every airbox extent (`margin_x`, `margin_y`, `z_above`,
-  `z_below`) at least as large as the larger lateral side of the meshed conductors;
+  `z_below`) at least as large as the larger lateral side of the meshed conductors
+  (for a `(low, high)` margin, each side);
   marker layers that are not meshed do not count. `validate_config()` warns
   otherwise. Set `refined_mesh_size` to at most half the trace width, or pass
   `auto_size=True`, and keep `max_mesh_size` coarse in the large airbox. `fmax` has no
@@ -790,7 +869,11 @@ for port in ("o1", "o2"):
 ```
 
 The receiver copies the source's geometry, stack, airbox, PEC blocks, symmetry
-plane and port declarations. A port it declares itself, with the source's
+plane and port declarations. It also takes the source's superconducting layers
+(`set_superconductor`) as independent copies, like the material overrides; a
+different setting of its own is replaced, with a logged warning. They are not a
+mesh input, so changing them afterwards on either simulation never raises the
+mesh-changed error. A port it declares itself, with the source's
 geometry, keeps its own excitation, impedance and R/L/C; the other ports keep
 the source's settings but are not excited, whatever the source excites. A
 driven receiver needs at least one port it excites itself, declared with
