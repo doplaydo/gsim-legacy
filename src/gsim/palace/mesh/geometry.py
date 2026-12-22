@@ -2394,8 +2394,8 @@ def wave_port_face(
         y), and whether the symmetry plane cut it.
 
     Raises:
-        ValueError: For a ``max_size`` port without domain bounds, or a face in
-            the removed half of the symmetry plane.
+        ValueError: For a ``max_size`` or ``full_height`` port without domain
+            bounds, or a face in the removed half of the symmetry plane.
     """
     x, y = port.center
     hw = port.width / 2
@@ -2419,6 +2419,16 @@ def wave_port_face(
         # Backward-compatible fallback when 3D bounds are unavailable.
         zmin = layer_zmin
         zmax = layer_zmax
+    elif port.full_height:
+        # The air box is not part of the layer stack, so the clamp below would
+        # cap the face just above the top metal, as a PEC lid in the port
+        # eigenproblem.
+        if domain_bounds is None:
+            raise ValueError(
+                f"Port '{port.name}' has full_height=True but "
+                "domain bounds were not provided to add_ports()"
+            )
+        _, _, zmin, _, _, zmax = domain_bounds
     else:
         zmin = zmin - port.z_margin
         zmax = zmax + port.z_margin
@@ -2961,6 +2971,7 @@ def add_ports(
                 port_info.append(
                     {
                         "portnumber": port_num,
+                        "name": port.name,
                         "type": "waveport",
                         "width": effective_width,
                         "xmin": xmin,
