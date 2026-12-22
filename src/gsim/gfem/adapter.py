@@ -88,9 +88,10 @@ WALL_GROUP = "absorbing"
 DEFAULT_CONDUCTIVITY_S_PER_M = 5.8e7
 
 #: Fraction of the smallest clearance around the signal conductor that the
-#: current loop keeps from its outline. The Palace loop keeps 1e-3 of it, a hair,
-#: which is right for Palace's own integral; gfem's ``Z_PI`` is a line integral of
-#: the finite-element H field and reads the wrong current in the first layer of
+#: current loop keeps from its outline. The conductor's thickness counts as a
+#: clearance here, which it does not for the Palace loop
+#: (``LOOP_STANDOFF_FRACTION``). gfem's ``Z_PI`` is a line integral of the
+#: finite-element H field and reads the wrong current in the first layer of
 #: elements beside the metal. Measured (um clearance, CPW with a 2 um thick
 #: signal, so 0.5 is 1 um): on a homogeneous-oxide CPW whose metal is a PEC hole
 #: (1 um elements) ``Z_PI`` is 19 % above ``Z_PV`` at 0.002 um and within 0.5 %
@@ -100,6 +101,10 @@ DEFAULT_CONDUCTIVITY_S_PER_M = 5.8e7
 #: not a convergence study: the loop wants to be about one element away from
 #: the metal and clear of every other conductor.
 LOOP_CLEARANCE_FRACTION = 0.5
+
+#: Fraction of the same clearance that the voltage path keeps from each
+#: conductor face, so that both ends are inside the meshed gap.
+VOLTAGE_CLEARANCE_FRACTION = 1e-3
 
 _CONDUCTIVITY_SUFFIX = "_conductivity"
 _PEC_SUFFIX = "_pec"
@@ -494,9 +499,10 @@ def impedance_paths_m(
     """The voltage path and current loop of a line, in gfem's coordinates.
 
     Sized by :func:`gsim.palace.line_impedance.line_impedance_paths`. The
-    voltage path keeps the same hair of clearance from each conductor face as
-    the Palace postprocessing path, so ``Z_PV`` integrates the same gap. The
-    current loop is wider than Palace's (see :data:`LOOP_CLEARANCE_FRACTION`).
+    voltage path crosses the same gap as the Palace postprocessing path and
+    keeps a hair of clearance from each face
+    (:data:`VOLTAGE_CLEARANCE_FRACTION`). The current loop is this module's own
+    (see :data:`LOOP_CLEARANCE_FRACTION`).
     The coordinates become metres on the plane z = 0, and the loop is closed
     by repeating its first corner as ``gfem.characteristic_impedance``
     requires (Palace's own list leaves it open).
@@ -513,16 +519,19 @@ def impedance_paths_m(
         ``(voltage, loop)``: the ``(2, 3)`` voltage path and the ``(5, 3)``
         closed loop around the signal conductor, in metres.
     """
-    paths = line_impedance_paths(signal=signal, ground=ground, domain=domain)
-    loop_paths = line_impedance_paths(
+    paths = line_impedance_paths(
         signal=signal,
         ground=ground,
         domain=domain,
-        clearance_fraction=loop_clearance_fraction,
+        clearance_fraction=VOLTAGE_CLEARANCE_FRACTION,
     )
-    voltage = _to_metres(paths.voltage)
-    loop = _to_metres((*loop_paths.current, loop_paths.current[0]))
-    return voltage, loop
+    (g_lo, g_hi), _ = ground
+    (s_lo, s_hi), _ = signal
+    gap = g_lo - s_hi if g_lo > s_hi else s_lo - g_hi
+    loop = _current_loop_m(
+        signal, domain, clearance_fraction=loop_clearance_fraction, gap=gap
+    )
+    return _to_metres(paths.voltage), loop
 
 
 def _current_loop_m(
@@ -530,12 +539,13 @@ def _current_loop_m(
     domain: Extent,
     *,
     clearance_fraction: float = LOOP_CLEARANCE_FRACTION,
+    gap: float = math.inf,
 ) -> NDArray[np.float64]:
     """Closed loop around the signal conductor alone, in metres on z = 0.
 
-    The clearance rule of :func:`line_impedance_paths` without a return
-    conductor: a fraction of the smallest clearance around the signal
-    conductor.
+    It keeps a fraction of the smallest clearance around the signal conductor:
+    its thickness, its distance to each domain wall and, with a return
+    conductor, the ``gap`` to it (um).
     """
     (s_lo, s_hi), (t_lo, t_hi) = signal
     (d_lo, d_hi), (e_lo, e_hi) = domain
@@ -545,7 +555,7 @@ def _current_loop_m(
             f"domain {domain}, so no path around it can be sampled."
         )
     clearance = clearance_fraction * min(
-        t_hi - t_lo, s_lo - d_lo, d_hi - s_hi, t_lo - e_lo, e_hi - t_hi
+        gap, t_hi - t_lo, s_lo - d_lo, d_hi - s_hi, t_lo - e_lo, e_hi - t_hi
     )
     corners = (
         (s_lo - clearance, t_lo - clearance),

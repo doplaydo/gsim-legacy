@@ -627,17 +627,17 @@ DOMAIN = ((-150.0, 150.0), (-203.0, 105.2))
 def test_impedance_paths_are_metres_on_the_port_plane():
     voltage, loop = impedance_paths_m(SIGNAL, GROUND, DOMAIN)
     palace = line_impedance_paths(signal=SIGNAL, ground=GROUND, domain=DOMAIN)
-    wide = line_impedance_paths(
-        signal=SIGNAL,
-        ground=GROUND,
-        domain=DOMAIN,
-        clearance_fraction=adapter.LOOP_CLEARANCE_FRACTION,
-    )
     assert voltage.shape == (2, 3)
     assert loop.shape == (5, 3)
-    # the voltage path is Palace's; the loop is the wider one
-    np.testing.assert_allclose(voltage[:, :2], np.array(palace.voltage) * UM)
-    np.testing.assert_allclose(loop[:4, :2], np.array(wide.current) * UM)
+    # the voltage path is Palace's, a hair (1e-3 of the 2 um thickness) shorter
+    # at each end
+    hair = np.array([[0.002, 0.0], [-0.002, 0.0]])
+    np.testing.assert_allclose(voltage[:, :2], (np.array(palace.voltage) + hair) * UM)
+    # the loop is half the thickness away from the signal
+    np.testing.assert_allclose(
+        loop[:4, :2],
+        np.array([(-6.0, 2.2), (6.0, 2.2), (6.0, 6.2), (-6.0, 6.2)]) * UM,
+    )
     np.testing.assert_array_equal(voltage[:, 2], 0.0)
     np.testing.assert_array_equal(loop[:, 2], 0.0)
 
