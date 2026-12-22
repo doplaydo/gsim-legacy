@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
+import gdsfactory as gf
+import gmsh
 import meshio
 import numpy as np
 import pytest
@@ -58,8 +61,9 @@ def test_write_uses_project_material_then_fallback_and_valid_mesh(
 ) -> None:
     simulation = fdtd.Simulation(
         pdk=fdtd_pdk_module,
+        background_material="SiO2",
         mesh_size_nm=750,
-        background_padding_um=0.25,
+        domain={"padding": 0.25},
         pml_cells=16,
         num_wavelengths=3,
         default_port="o1",
@@ -69,7 +73,13 @@ def test_write_uses_project_material_then_fallback_and_valid_mesh(
     assert resolved.materials["Si"].source == "project"
     assert resolved.materials["Si"].refractive_index == pytest.approx(3.475687046)
 
-    artifacts = simulation.write(tmp_path)
+    with pytest.warns(UserWarning, match="dispersion is not sent") as caught:
+        artifacts = simulation.write(tmp_path)
+    assert {
+        warning.filename
+        for warning in caught
+        if "dispersion is not sent" in str(warning.message)
+    } == {__file__}
     document = json.loads(artifacts.config_path.read_text(encoding="utf8"))
     mesh = meshio.read(artifacts.mesh_path)
 
@@ -104,8 +114,128 @@ def test_write_uses_project_material_then_fallback_and_valid_mesh(
     assert port_points[:, 2].max() == pytest.approx(220)
     assert len(_internal_horizontal_boundary_faces(mesh, "core")) == 0
 
+    background_points = _physical_group_points(mesh, "background", "tetra")
+    non_pml_bounds = document["grid"]["non_pml_bounds"]
+    assert non_pml_bounds["min"] == pytest.approx(background_points.min(axis=0))
+    assert non_pml_bounds["max"] == pytest.approx(background_points.max(axis=0))
+
     mesh_header = artifacts.mesh_path.read_text(encoding="utf8").splitlines()
     assert mesh_header[mesh_header.index("$MeshFormat") + 1] == "2.2 0 8"
+
+
+def test_write_resolves_virtual_port_layer_without_meshing_marker(
+    tmp_path, fdtd_pdk_module
+) -> None:
+    fdtd_pdk_module.PDK.activate()
+    component = gf.Component()
+    component.add_polygon(
+        [(0, -0.25), (2, -0.25), (2, 0.25), (0, 0.25)],
+        layer=(1, 0),
+    )
+    component.add_polygon(
+        [(0, -0.3), (2, -0.3), (2, 0.3), (0, 0.3)],
+        layer=(100, 0),
+    )
+    component.add_port(
+        name="o1", center=(0, 0), width=0.5, orientation=180, layer=(100, 0)
+    )
+    component.add_port(
+        name="o2", center=(2, 0), width=0.5, orientation=0, layer=(100, 0)
+    )
+    simulation = fdtd.Simulation(pdk=fdtd_pdk_module)
+    resolved = simulation.geometry(component, port_layer_map={(100, 0): "core"})
+    simulation.source(port="o1")
+
+    assert {port.layer_key for port in resolved.ports.values()} == {"core"}
+    assert simulation.geometry.port_layer_map == {(100, 0): "core"}
+    artifacts = simulation.write(tmp_path)
+    mesh = meshio.read(artifacts.mesh_path)
+    assert set(mesh.field_data) == {"background", "core", "port_o1", "port_o2"}
+
+
+def test_enabled_dispersion_writes_dispersive_models(
+    tmp_path,
+    fdtd_pdk_module,
+) -> None:
+    simulation = fdtd.Simulation(
+        pdk=fdtd_pdk_module,
+        mesh_size_nm=750,
+        domain={"padding": 0.25},
+        pml_cells=16,
+        num_wavelengths=3,
+        default_port="o1",
+    )
+    simulation.materials(background="SiO2", dispersion=True)
+    simulation.geometry("straight", settings={"length": 2.0})
+
+    artifacts = simulation.write(tmp_path)
+    document = json.loads(artifacts.config_path.read_text(encoding="utf8"))
+
+    silicon_table = document["materials"]["Si"]["dispersion"]["table"]
+    assert np.interp(
+        1550, silicon_table["wavelength_nm"], silicon_table["n"]
+    ) == pytest.approx(3.475687046, abs=1e-5)
+    assert document["materials"]["SiO2"]["dispersion"]["sellmeier"]["b"] == [
+        0.6961663,
+        0.4079426,
+        0.8974794,
+    ]
+    assert document["background_refractive_index"] == pytest.approx(1.4440236217)
+
+
+def test_write_keeps_background_level_without_polygons(
+    tmp_path,
+    fdtd_pdk_module,
+) -> None:
+    buried_oxide = fdtd_pdk_module.PDK.layer_stack.layers["buried_oxide"]
+    object.__setattr__(buried_oxide, "background", True)
+    object.__setattr__(buried_oxide, "background_exclude_layers", ())
+    simulation = fdtd.Simulation(
+        pdk=fdtd_pdk_module,
+        mesh_size_nm=750,
+        domain={"padding": 0.25},
+        pml_cells=16,
+        num_wavelengths=3,
+        default_port="o1",
+    )
+    resolved = simulation.geometry("straight", settings={"length": 2.0})
+
+    assert resolved.layers["buried_oxide"].geometry.area == pytest.approx(2.0 * 1.0)
+    assert resolved.layers["buried_oxide"].geometry.bounds == pytest.approx(
+        (0, -0.5, 2, 0.5)
+    )
+
+    artifacts = simulation.write(tmp_path)
+    mesh = meshio.read(artifacts.mesh_path)
+
+    assert "buried_oxide" in mesh.field_data
+    assert "buried_oxide" in artifacts.manifest.layers
+
+
+def test_write_uses_lf_line_endings(tmp_path, fdtd_pdk_module, monkeypatch) -> None:
+    """The cloud solver crashes on CRLF meshes, so Windows output must be LF."""
+    gmsh_write = gmsh.write
+
+    def write_like_windows(path: str) -> None:
+        # Gmsh already writes CRLF on Windows; force it on every platform.
+        gmsh_write(path)
+        mesh_path = Path(path)
+        content = mesh_path.read_bytes().replace(b"\r\n", b"\n")
+        mesh_path.write_bytes(content.replace(b"\n", b"\r\n"))
+
+    monkeypatch.setattr(gmsh, "write", write_like_windows)
+    simulation = fdtd.Simulation(
+        pdk=fdtd_pdk_module,
+        mesh_size_nm=750,
+        default_port="o1",
+    )
+    simulation.geometry("straight", settings={"length": 2.0})
+
+    artifacts = simulation.write(tmp_path)
+
+    # The config check only bites on the Windows CI runner.
+    assert b"\r" not in artifacts.mesh_path.read_bytes()
+    assert b"\r" not in artifacts.config_path.read_bytes()
 
 
 def test_write_requires_geometry(tmp_path) -> None:
@@ -135,6 +265,12 @@ def test_explicit_domain_bounds_set_background_box(
 
     assert background_points.min(axis=0) == pytest.approx([0.0, -500.0, -400.0])
     assert background_points.max(axis=0) == pytest.approx([2000.0, 500.0, 600.0])
+
+    document = json.loads(artifacts.config_path.read_text(encoding="utf8"))
+    assert document["grid"]["non_pml_bounds"] == {
+        "min": pytest.approx([0.0, -500.0, -400.0]),
+        "max": pytest.approx([2000.0, 500.0, 600.0]),
+    }
 
 
 def test_explicit_domain_bounds_must_contain_geometry(
@@ -174,7 +310,7 @@ def test_explicit_domain_bounds_must_contain_source(
         simulation.write(tmp_path)
 
 
-def test_explicit_domain_bounds_must_contain_monitor(
+def test_explicit_domain_bounds_crop_monitor_with_warning(
     tmp_path,
     fdtd_pdk_module,
 ) -> None:
@@ -194,8 +330,11 @@ def test_explicit_domain_bounds_must_contain_monitor(
         heatmap=fdtd.Heatmap(quantity="abs_e", wavelengths_um=[1.55]),
     )
 
-    with pytest.raises(FDTDConfigError, match=r"Monitor 'cross'.*z-extent"):
-        simulation.write(tmp_path)
+    with pytest.warns(UserWarning, match=r"Monitor 'cross' cropped.*z extent"):
+        artifacts = simulation.write(tmp_path)
+    monitor = json.loads(artifacts.config_path.read_text())["monitors"][0]
+    assert monitor["region_min"] == pytest.approx([0, 0, -400])
+    assert monitor["region_max"] == pytest.approx([2000, 0, 600])
 
 
 def test_coarse_transfer_mesh_preserves_ten_nm_cad_feature(
@@ -239,7 +378,7 @@ def test_vertical_port_becomes_fiber_monitor_not_material_port(
         pdk=fdtd_pdk_module,
         default_port="o1",
         mesh_size_nm=750,
-        background_padding_um=0.25,
+        domain={"padding": 0.25},
     )
     simulation.geometry("vertical_coupler")
 
@@ -249,6 +388,7 @@ def test_vertical_port_becomes_fiber_monitor_not_material_port(
 
     assert document["excitation"]["type"] == "eigenmode"
     assert document["excitation"]["default_port"] == "o1"
+    assert "mode" not in document["excitation"]
     assert set(document["geometry"]["ports"]) == {"o1"}
     assert "port_o2" not in mesh.field_data
     assert document["monitors"][0]["name"] == "o2"
@@ -268,7 +408,7 @@ def test_vertical_default_port_uses_gaussian_beam(
         pdk=fdtd_pdk_module,
         default_port="o2",
         mesh_size_nm=750,
-        background_padding_um=0.25,
+        domain={"padding": 0.25},
     )
     simulation.source(
         vertical_monitor_heatmap=fdtd.Heatmap(
@@ -323,7 +463,7 @@ def test_write_restores_options_from_existing_gmsh_session(
             pdk=fdtd_pdk_module,
             default_port="o1",
             mesh_size_nm=750,
-            background_padding_um=0.25,
+            domain={"padding": 0.25},
         )
         simulation.geometry("straight", settings={"length": 2.0})
         simulation.write(tmp_path)

@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 
 import gdsfactory as gf
+import meshio
+import numpy as np
 import pytest
 
 from gsim.palace import DrivenSim, EigenmodeSim, ElectrostaticSim
@@ -19,7 +21,7 @@ from gsim.palace import DrivenSim, EigenmodeSim, ElectrostaticSim
 # ---------------------------------------------------------------------------
 
 
-def _make_cpw_component():
+def _make_cpw_component(with_ports: bool = True):
     """Create a simple GSG electrode component."""
     gf.gpdk.PDK.activate()
 
@@ -30,6 +32,7 @@ def _make_cpw_component():
         g_width: float = 40,
         gap_width: float = 6,
         layer=gf.gpdk.LAYER.M1,
+        with_ports: bool = True,
     ) -> gf.Component:
         c = gf.Component()
         r1 = c << gf.c.rectangle((length, g_width), centered=True, layer=layer)
@@ -37,11 +40,13 @@ def _make_cpw_component():
         c << gf.c.rectangle((length, s_width), centered=True, layer=layer)
         r3 = c << gf.c.rectangle((length, g_width), centered=True, layer=layer)
         r3.move((0, -(g_width + s_width) / 2 - gap_width))
+        if not with_ports:
+            return c
         c.add_port(
             name="o1",
             center=(-length / 2, 0),
             width=s_width,
-            orientation=0,
+            orientation=180,
             port_type="electrical",
             layer=layer,
         )
@@ -49,19 +54,29 @@ def _make_cpw_component():
             name="o2",
             center=(length / 2, 0),
             width=s_width,
-            orientation=180,
+            orientation=0,
             port_type="electrical",
             layer=layer,
         )
         return c
 
-    return gsg_electrode()
+    return gsg_electrode(with_ports=with_ports)
 
 
 @pytest.fixture(scope="module")
 def cpw_component():
     """Create a shared CPW component for all tests in the module."""
     return _make_cpw_component()
+
+
+@pytest.fixture(scope="module")
+def portless_component():
+    """The CPW electrodes without ports, for simulations that take none.
+
+    Driven fixtures store port settings on ``cpw_component``'s ports, and a
+    later simulation of that component would mesh them too.
+    """
+    return _make_cpw_component(with_ports=False)
 
 
 # ---------------------------------------------------------------------------
@@ -72,8 +87,8 @@ def cpw_component():
 class TestDrivenSimWorkflow:
     """End-to-end DrivenSim: configure -> validate -> mesh -> write_config."""
 
-    @classmethod
     @pytest.fixture(scope="class")
+    @classmethod
     def driven_sim(cls, tmp_path_factory, cpw_component):
         """Create and mesh a DrivenSim with CPW ports."""
         tmp_path = tmp_path_factory.mktemp("driven")
@@ -116,13 +131,13 @@ class TestDrivenSimWorkflow:
         assert mesh_path.stat().st_size > 0
 
     def test_mesh_has_physical_groups(self, driven_sim):
-        groups = driven_sim._last_mesh_result.groups
+        groups = driven_sim.mesh_groups
         assert len(groups["volumes"]) > 0
         assert "P1" in groups["port_surfaces"]
         assert "P2" in groups["port_surfaces"]
 
     def test_mesh_has_absorbing_boundary(self, driven_sim):
-        groups = driven_sim._last_mesh_result.groups
+        groups = driven_sim.mesh_groups
         assert "absorbing" in groups["boundary_surfaces"]
 
     def test_write_config_creates_json(self, driven_sim):
@@ -145,6 +160,24 @@ class TestDrivenSimWorkflow:
         assert "LumpedPort" in boundaries
         assert len(boundaries["LumpedPort"]) == 2
         assert "Absorbing" in boundaries
+
+    def test_absorbing_order_written_to_config(self, driven_sim):
+        config_path = Path(driven_sim._output_dir) / "config.json"
+        driven_sim.write_config()
+        absorbing = json.loads(config_path.read_text())["Boundaries"]["Absorbing"]
+        assert absorbing["Order"] == 2
+
+        driven_sim.absorbing_order = 1
+        try:
+            driven_sim.write_config()
+            absorbing = json.loads(config_path.read_text())["Boundaries"]["Absorbing"]
+            assert absorbing["Order"] == 1
+        finally:
+            driven_sim.absorbing_order = 2
+
+    def test_absorbing_order_rejects_unsupported_order(self):
+        with pytest.raises(ValueError, match="absorbing_order"):
+            DrivenSim(absorbing_order=3)
 
     def test_validate_mesh_passes(self, driven_sim):
         result = driven_sim.validate_mesh()
@@ -171,8 +204,8 @@ class TestDrivenSimWorkflow:
 class TestDrivenSimInplanePorts:
     """DrivenSim with single-element inplane lumped ports."""
 
-    @classmethod
     @pytest.fixture(scope="class")
+    @classmethod
     def inplane_sim(cls, tmp_path_factory, cpw_component):
         """Create and mesh a DrivenSim with inplane lumped ports."""
         tmp_path = tmp_path_factory.mktemp("inplane")
@@ -180,6 +213,8 @@ class TestDrivenSimInplanePorts:
         sim.set_output_dir(str(tmp_path / "palace-sim"))
         sim.set_geometry(cpw_component)
         sim.set_stack(substrate_thickness=2.0, air_above=300.0)
+        # Inplane ports straddle the design edge; the airbox keeps them inside.
+        sim.set_airbox(margin_x=10.0)
         sim.add_port("o1", layer="metal1", length=5.0, impedance=50.0)
         sim.add_port("o2", layer="metal1", length=5.0, impedance=50.0)
         sim.set_driven(fmin=1e9, fmax=50e9, num_points=20)
@@ -208,6 +243,8 @@ def test_validate_mesh_autogenerates_config(tmp_path, cpw_component):
     sim.set_output_dir(str(tmp_path / "palace-sim-autoconfig"))
     sim.set_geometry(cpw_component)
     sim.set_stack(substrate_thickness=2.0, air_above=300.0)
+    # Inplane ports straddle the design edge; the airbox keeps them inside.
+    sim.set_airbox(margin_x=10.0)
     sim.add_port("o1", layer="metal1", length=5.0, impedance=50.0)
     sim.add_port("o2", layer="metal1", length=5.0, impedance=50.0)
     sim.set_driven(fmin=1e9, fmax=50e9, num_points=20)
@@ -223,59 +260,115 @@ def test_validate_mesh_autogenerates_config(tmp_path, cpw_component):
     assert config_path.exists(), "validate_mesh should auto-generate config.json"
 
 
-def test_reactive_port_parameters_go_to_lumped_element(tmp_path, cpw_component):
-    """Reactive parameters must go into a passive LumpedPort (Active: false).
+def test_write_config_rejects_port_outside_domain(tmp_path, cpw_component):
+    """A port past the domain edge must fail locally, not on the cloud.
 
-    Driven simulations forbid L/C on excited ports in Palace.  The fix is to
-    emit an additional passive port entry (Active: false) on the same boundary
-    surface carrying the reactive R/L/C, while the excited port gets only R.
+    Palace aborts on such a mesh (MFEM ``STable3D``) without writing a log.
     """
     sim = DrivenSim()
-    sim.set_output_dir(str(tmp_path / "palace-sim-reactive"))
+    sim.set_output_dir(str(tmp_path / "palace-sim-port-outside"))
+    sim.set_geometry(cpw_component)
+    sim.set_stack(substrate_thickness=2.0)
+    sim.add_port("o1", layer="metal1", length=5.0, impedance=50.0)
+    sim.add_port("o2", layer="metal1", length=5.0, impedance=50.0)
+    sim.set_driven(fmin=1e9, fmax=50e9, num_points=20)
+    sim.mesh(preset="coarse")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        sim.write_config()
+
+    message = str(excinfo.value)
+    assert "Port P1 ('o1') lies outside the meshed domain" in message
+    assert "Port P2 ('o2') lies outside the meshed domain" in message
+    assert "set_airbox(" in message
+
+
+def _driven_lumped_ports(tmp_path, cpw_component, name, **o1_kwargs):
+    """Write a two-port driven config and return its LumpedPort entries."""
+    sim = DrivenSim()
+    sim.set_output_dir(str(tmp_path / name))
     sim.set_geometry(cpw_component)
     sim.set_stack(substrate_thickness=2.0, air_above=300.0)
-    sim.add_port(
-        "o1",
-        layer="metal1",
-        length=5.0,
-        impedance=50.0,
-        resistance=2.5,
-        inductance=10e-9,
-        capacitance=1e-15,
-    )
+    # Inplane ports straddle the design edge; the airbox keeps them inside.
+    sim.set_airbox(margin_x=10.0)
+    sim.add_port("o1", layer="metal1", length=5.0, **o1_kwargs)
     sim.add_port("o2", layer="metal1", length=5.0, impedance=50.0)
     sim.set_driven(fmin=1e9, fmax=50e9, num_points=20)
     sim.mesh(preset="coarse")
     sim.write_config()
-
     assert sim._output_dir is not None
-    config_path = Path(sim._output_dir) / "config.json"
-    config = json.loads(config_path.read_text())
-    boundaries = config["Boundaries"]
+    config = json.loads((Path(sim._output_dir) / "config.json").read_text())
+    assert "LumpedElement" not in config["Boundaries"]
+    return config["Boundaries"]["LumpedPort"]
 
-    assert "LumpedPort" in boundaries
-    # 2 primary ports + 1 passive reactive port
-    assert len(boundaries["LumpedPort"]) == 3
-    assert "LumpedElement" not in boundaries
 
-    # Excited port 1 must have only R (no reactive terms)
-    p1 = next(port for port in boundaries["LumpedPort"] if port["Index"] == 1)
-    assert p1["R"] == 50.0
-    assert "L" not in p1
-    assert "C" not in p1
+def test_driven_non_excited_port_keeps_its_elements(tmp_path, cpw_component):
+    """A non-excited driven port carries R/L/C on one active entry.
 
-    # Passive reactive port must be Active: false and carry R/L/C
-    passive = [p for p in boundaries["LumpedPort"] if not p.get("Active", True)]
-    assert len(passive) == 1
-    rp = passive[0]
-    assert rp.get("Active") is False
-    assert rp["R"] == 2.5
-    assert rp["L"] == 10e-9
-    assert rp["C"] == 1e-15
-    assert "Attributes" in rp
-    assert "Direction" in rp
-    # Passive port must share the same boundary attributes as the excited port
-    assert rp["Attributes"] == p1["Attributes"]
+    Palace skips ports with ``"Active": false`` entirely, so the elements must
+    sit on the port's own entry, which Palace applies in parallel.
+    """
+    ports = _driven_lumped_ports(
+        tmp_path,
+        cpw_component,
+        "palace-sim-element",
+        impedance=50.0,
+        resistance=2.5,
+        inductance=10e-9,
+        capacitance=1e-15,
+        excited=False,
+    )
+    assert len(ports) == 2
+    assert all(port.get("Active", True) for port in ports)
+    p1 = next(port for port in ports if port["Index"] == 1)
+    assert p1["Excitation"] is False
+    assert (p1["R"], p1["L"], p1["C"]) == (2.5, 10e-9, 1e-15)
+
+
+def test_driven_capacitor_port_has_no_default_resistance(tmp_path, cpw_component):
+    """A capacitor-only element must not get the 50 ohm default in parallel."""
+    ports = _driven_lumped_ports(
+        tmp_path, cpw_component, "palace-sim-cap", capacitance=1.91e-15, excited=False
+    )
+    p1 = next(port for port in ports if port["Index"] == 1)
+    assert p1["C"] == 1.91e-15
+    assert "R" not in p1
+    assert p1.get("Active", True)
+
+
+def test_driven_excited_port_keeps_its_reactance(tmp_path, cpw_component):
+    """An excited driven port carries its L/C on its own entry; Palace applies them."""
+    ports = _driven_lumped_ports(
+        tmp_path,
+        cpw_component,
+        "palace-sim-excited",
+        impedance=50.0,
+        inductance=10e-9,
+        capacitance=1e-15,
+    )
+    assert len(ports) == 2
+    assert all(port.get("Active", True) for port in ports)
+    p1 = next(port for port in ports if port["Index"] == 1)
+    assert p1["Excitation"] == 1
+    assert (p1["R"], p1["L"], p1["C"]) == (50.0, 10e-9, 1e-15)
+
+
+def test_driven_excited_port_separate_resistance_is_reported(
+    tmp_path, cpw_component, caplog
+):
+    """An excited port's R is its reference impedance: a different resistance warns."""
+    with caplog.at_level("WARNING", logger="gsim.palace.mesh.config_generator"):
+        ports = _driven_lumped_ports(
+            tmp_path,
+            cpw_component,
+            "palace-sim-excited-r",
+            impedance=50.0,
+            resistance=2.5,
+            capacitance=1e-15,
+        )
+    p1 = next(port for port in ports if port["Index"] == 1)
+    assert (p1["R"], p1["C"]) == (50.0, 1e-15)
+    assert "resistance=2.5 is ignored" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -286,14 +379,14 @@ def test_reactive_port_parameters_go_to_lumped_element(tmp_path, cpw_component):
 class TestEigenmodeSimWorkflow:
     """End-to-end EigenmodeSim: configure -> mesh -> write_config."""
 
-    @classmethod
     @pytest.fixture(scope="class")
-    def eigenmode_sim(cls, tmp_path_factory, cpw_component):
+    @classmethod
+    def eigenmode_sim(cls, tmp_path_factory, portless_component):
         """Create and mesh an EigenmodeSim."""
         tmp_path = tmp_path_factory.mktemp("eigenmode")
         sim = EigenmodeSim()
         sim.set_output_dir(str(tmp_path / "palace-sim"))
-        sim.set_geometry(cpw_component)
+        sim.set_geometry(portless_component)
         sim.set_stack(substrate_thickness=2.0, air_above=300.0)
         sim.set_eigenmode(num_modes=5, target=50e9)
         sim.mesh(preset="coarse")
@@ -321,20 +414,23 @@ class TestEigenmodeSimWorkflow:
         result = eigenmode_sim.validate_mesh()
         assert result.valid, f"Mesh validation failed: {result}"
 
-    def test_config_has_floquet_periodic_boundary(self, tmp_path, cpw_component):
+    @pytest.mark.parametrize("axis", ["x", "y"])
+    @pytest.mark.parametrize("margin", [0.0, 7.5])
+    def test_config_has_floquet_periodic_boundary(
+        self, tmp_path, portless_component, axis, margin
+    ):
         """Floquet in eigenmode emits Palace Periodic boundary section."""
         sim = EigenmodeSim()
         sim.set_output_dir(str(tmp_path / "palace-sim-floquet"))
-        sim.set_geometry(cpw_component)
+        sim.set_geometry(portless_component)
         sim.set_stack(substrate_thickness=2.0, air_above=300.0)
         sim.set_eigenmode(
             num_modes=5,
             target=50e9,
             floquet=True,
-            phi_target=1.57,
-            n_eff_guess=2.2,
+            phi_target=-1.57,
         )
-        sim.mesh(preset="coarse", periodic_axis="x")
+        sim.mesh(preset="coarse", periodic_axis=axis, margin_x=margin, margin_y=margin)
         sim.write_config()
 
         assert sim._output_dir is not None
@@ -343,13 +439,35 @@ class TestEigenmodeSimWorkflow:
         periodic = config["Boundaries"]["Periodic"]
 
         assert len(periodic["FloquetWaveVector"]) == 3
-        assert periodic["FloquetWaveVector"][0] > 0
-        assert periodic["FloquetWaveVector"][1] == pytest.approx(0.0)
-        assert periodic["FloquetWaveVector"][2] == pytest.approx(0.0)
-        assert len(periodic["BoundaryPairs"]) == 1
+        mesh = meshio.read(Path(sim._output_dir) / "palace.msh")
+        axis_index = "xy".index(axis)
         pair = periodic["BoundaryPairs"][0]
+        triangles = mesh.get_cells_type("triangle")
+        attributes = mesh.get_cell_data("gmsh:physical", "triangle")
+        donor_nodes = np.unique(triangles[np.isin(attributes, pair["DonorAttributes"])])
+        receiver_nodes = np.unique(
+            triangles[np.isin(attributes, pair["ReceiverAttributes"])]
+        )
+        mesh_period = (
+            mesh.points[receiver_nodes, axis_index].mean()
+            - mesh.points[donor_nodes, axis_index].mean()
+        )
+        expected_vector = [0.0, 0.0, 0.0]
+        expected_vector[axis_index] = -1.57 / mesh_period
+        assert periodic["FloquetWaveVector"] == pytest.approx(expected_vector)
+        assert len(periodic["BoundaryPairs"]) == 1
         assert len(pair["DonorAttributes"]) > 0
         assert len(pair["ReceiverAttributes"]) > 0
+        assert pair["Translation"][axis_index] == pytest.approx(
+            mesh_period, rel=0, abs=1e-10
+        )
+
+        sim.eigenmode.periodic_length = mesh_period
+        sim.write_config()
+
+        sim.eigenmode.periodic_length = mesh_period / 2
+        with pytest.raises(ValueError, match="does not match the mesh translation"):
+            sim.write_config()
 
 
 # ---------------------------------------------------------------------------
@@ -360,14 +478,14 @@ class TestEigenmodeSimWorkflow:
 class TestElectrostaticSimWorkflow:
     """End-to-end ElectrostaticSim: configure -> mesh -> write_config."""
 
-    @classmethod
     @pytest.fixture(scope="class")
-    def electrostatic_sim(cls, tmp_path_factory, cpw_component):
+    @classmethod
+    def electrostatic_sim(cls, tmp_path_factory, portless_component):
         """Create and mesh an ElectrostaticSim with terminals."""
         tmp_path = tmp_path_factory.mktemp("electrostatic")
         sim = ElectrostaticSim()
         sim.set_output_dir(str(tmp_path / "palace-sim"))
-        sim.set_geometry(cpw_component)
+        sim.set_geometry(portless_component)
         sim.set_stack(substrate_thickness=2.0, air_above=300.0)
         sim.add_terminal("T1", layer="metal1")
         sim.add_terminal("T2", layer="metal1")
@@ -402,7 +520,7 @@ class TestElectrostaticSimWorkflow:
         assert "WavePort" not in boundaries
 
     def test_planar_conductor_terminal_not_grounded(
-        self, tmp_path_factory, cpw_component
+        self, tmp_path_factory, portless_component
     ):
         """Terminals on planar (thin) conductor layers must be picked up.
 
@@ -415,7 +533,7 @@ class TestElectrostaticSimWorkflow:
         tmp_path = tmp_path_factory.mktemp("electrostatic_planar")
         sim = ElectrostaticSim()
         sim.set_output_dir(str(tmp_path / "palace-sim"))
-        sim.set_geometry(cpw_component)
+        sim.set_geometry(portless_component)
         sim.set_stack(substrate_thickness=2.0, air_above=300.0)
         sim.add_terminal("T1", layer="metal1")
         sim.add_terminal("T2", layer="metal1")
@@ -478,7 +596,7 @@ class TestValidationErrors:
         sim.set_output_dir(str(tmp_path / "test"))
         sim.set_geometry(_make_cpw_component())
         sim.set_stack(air_above=300.0)
-        sim.set_eigenmode(num_modes=5)
+        sim.set_eigenmode(num_modes=5, target=5e9)
         result = sim.validate_config()
         assert result.valid, f"Validation failed: {result}"
 
@@ -500,8 +618,8 @@ class TestValidationErrors:
 class TestMaterialOverrides:
     """Test material override configuration flows through to config."""
 
-    @classmethod
     @pytest.fixture(scope="class")
+    @classmethod
     def material_sim(cls, tmp_path_factory, cpw_component):
         """Create a DrivenSim with material overrides."""
         tmp_path = tmp_path_factory.mktemp("materials")
@@ -553,17 +671,16 @@ class TestNumericalConfig:
         sim.set_stack(substrate_thickness=2.0, air_above=300.0)
         sim.add_cpw_port("o1", layer="metal1", s_width=10, gap_width=6, length=5.0)
         sim.add_cpw_port("o2", layer="metal1", s_width=10, gap_width=6, length=5.0)
-        sim.set_driven(fmin=1e9, fmax=100e9)
-        sim.set_numerical(
-            order=3,
-            tolerance=2e-7,
-            max_iterations=777,
-            solver_type="Default",
-            preconditioner="AMS",
-            device="CPU",
-        )
+        sim.solver.driven.fmin = 2e9
+        sim.solver.driven.fmax = 10e9
+        sim.solver.order = 3
+        sim.solver.linear.tolerance = 2e-7
+        sim.solver.linear.max_iterations = 777
+        sim.solver.linear.preconditioner = "AMS"
+        sim.solver.linear.solver_type = "Default"
 
         sim.mesh(preset="coarse")
+        sim.solver.driven.num_points = 11
         sim.write_config()
         assert sim._output_dir is not None
         config_path = sim._output_dir / "config.json"
@@ -577,6 +694,39 @@ class TestNumericalConfig:
         assert "Preconditioner" not in linear
         assert config["Solver"]["Order"] == 3
         assert config["Solver"]["Device"] == "CPU"
+        sample = config["Solver"]["Driven"]["Samples"][0]
+        assert sample["MinFreq"] == 2.0
+        assert sample["MaxFreq"] == 10.0
+        assert sample["FreqStep"] == pytest.approx(0.8)
+
+    def test_grouped_eigenmode_settings_flow_to_config(
+        self, portless_component, tmp_path
+    ):
+        sim = EigenmodeSim(
+            solver={
+                "order": 1,
+                "linear": {"tolerance": 1e-6, "max_iterations": 400},
+                "eigenmode": {"num_modes": 2, "target": 4e9, "tolerance": 1e-8},
+            }
+        )
+        sim.set_output_dir(tmp_path / "grouped-eigenmode")
+        sim.set_geometry(portless_component)
+        sim.set_stack(substrate_thickness=2.0)
+        sim.mesh(preset="coarse")
+        # Updating common controls after meshing must retain the target.
+        sim.set_solver(order=1, tolerance=2e-6)
+        sim.solver.eigenmode.save = 2
+        sim.write_config()
+        assert sim.output_dir is not None
+        config = json.loads((sim.output_dir / "config.json").read_text())
+        assert config["Solver"]["Order"] == 1
+        assert config["Solver"]["Linear"]["Tol"] == 2e-6
+        assert config["Solver"]["Eigenmode"] == {
+            "N": 2,
+            "Target": 4.0,
+            "Tol": 1e-8,
+            "Save": 2,
+        }
 
     def test_mumps_solver_config_defaults(self, cpw_component, tmp_path):
         sim = DrivenSim()
@@ -598,11 +748,10 @@ class TestNumericalConfig:
         assert linear["Type"] == "MUMPS"
         assert linear["KSPType"] == "GMRES"
         assert linear["Tol"] == 1e-8
-        assert linear["MaxIts"] == 1
-        assert linear["MGMaxLevels"] == 1
-        assert linear["EstimatorMaxIts"] == 0
-        assert linear["EstimatorTol"] == 1e-6
-        assert linear["DivFreeTol"] == 1e-6
-        assert linear["DivFreeMaxIts"] == 0
+        assert linear["MaxIts"] == 400
+        assert linear["MGMaxLevels"] == 100
+        assert linear["EstimatorTol"] == 1e-2
+        assert "EstimatorMaxIts" not in linear
+        assert "DivFreeMaxIts" not in linear
         assert linear["PCMatReal"] is False
         assert linear["ComplexCoarseSolve"] is True

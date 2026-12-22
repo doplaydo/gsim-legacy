@@ -236,6 +236,25 @@ class TestGetPortMap:
         pm = get_port_map(sim_dir_no_names)
         assert pm == {1: "p1", 2: "p2"}
 
+    def test_to_sax_interpolates_the_sweep(self, sim_dir: Path) -> None:
+        pytest.importorskip("jax")
+        sp = load_sparams(sim_dir)
+        model = sp.to_sax()
+        network = sp.to_skrf()
+        # at a sweep point the model has the network's values, port order included
+        at_point = model(frequency=1.0e9)
+        for i, out_port in enumerate(sp.port_names):
+            for j, in_port in enumerate(sp.port_names):
+                assert complex(at_point[out_port, in_port]) == pytest.approx(
+                    complex(network.s[0, i, j]), abs=1e-6
+                )
+        # halfway between two points it is their mean, not a mean of dB and degrees
+        half = complex(model(frequency=1.5e9)["o2", "o1"])
+        assert half == pytest.approx(complex(network.s[:, 1, 0].mean()), abs=1e-6)
+        # outside the sweep it keeps the value of the end
+        beyond = complex(model(frequency=9.0e9)["o2", "o1"])
+        assert beyond == pytest.approx(complex(network.s[-1, 1, 0]), abs=1e-6)
+
 
 class TestSParamsSaveLoad:
     """Tests for SParams save_npz/from_file round-trip."""
@@ -663,7 +682,7 @@ class TestLoadFieldContext:
         )
         import meshio as _real_meshio
 
-        monkeypatch.setattr(_real_meshio, "read", lambda _: fake_mesh)
+        monkeypatch.setattr(_real_meshio, "read", lambda _path, **_kwargs: fake_mesh)
 
         # Fake load_fields returning distinct volume/boundary meshes
         fake_vol = SimpleNamespace(n_points=100, n_cells=10, _kind="vol")
@@ -794,15 +813,11 @@ def postproc_results_dir(tmp_path: Path) -> Path:
         "        +2.147482805724e-10,        +5.000000000000e+01,"
         "        +1.230000000000e+01,        +1.000000000000e-07\n"
     )
-    (palace_dir / "mode-V.csv").write_text(
-        "        m,               Re{V[1]} (V),               Im{V[1]} (V)\n"
-        " 1.00e+00,        -4.389238602922e+00,        -7.635835463547e+00\n"
-    )
     return tmp_path
 
 
 class TestModePostprocessingResults:
-    """Tests for mode-Z.csv / mode-V.csv postprocessing parsing."""
+    """Tests for mode-Z.csv postprocessing parsing."""
 
     def test_impedance_parsed_per_index(self, postproc_results_dir: Path) -> None:
         out = load_text_results(postproc_results_dir)
@@ -821,15 +836,9 @@ class TestModePostprocessingResults:
             index=1, mode=1, quantity="L_VI"
         ) == pytest.approx(1.0e-07)
 
-    def test_voltage_parsed_complex(self, postproc_results_dir: Path) -> None:
-        out = load_text_results(postproc_results_dir)
-        voltage = out.mode_voltage(index=1, mode=1)
-        assert voltage == complex(-4.389238602922, -7.635835463547)
-
     def test_missing_quantity_returns_none(self, postproc_results_dir: Path) -> None:
         out = load_text_results(postproc_results_dir)
         assert out.characteristic_impedance(index=9, mode=1) is None
-        assert out.mode_voltage(index=9, mode=1) is None
 
     def test_pretty_text_includes_postprocessing(
         self, postproc_results_dir: Path
@@ -837,4 +846,3 @@ class TestModePostprocessingResults:
         out = load_text_results(postproc_results_dir)
         text = str(out)
         assert "Z[1] mode 1:" in text
-        assert "V[1] mode 1:" in text

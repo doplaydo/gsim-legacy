@@ -2,45 +2,81 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Mapping
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
+from tempfile import mkdtemp
+from typing import Any, Self
 
 import gdsfactory as gf
 from pdk_schema import Index, ScalarValue
 
+from gsim.common.cloud import CloudJobMixin
 from gsim.common.materials import (
     MaterialResolutionError,
     MaterialSnapshot,
+    canonical_material_name,
     get_project_material_cards,
     resolve_material_snapshot,
 )
 from gsim.common.materials._helpers import material_card
-from gsim.common.pdk import ResolvedPassivePcell, resolve_passive_pcell
+from gsim.common.materials.registry import get_project_material_aliases
+from gsim.common.pdk import ResolvedPassivePcell
 from gsim.fdtd.api import (
     DipoleSource,
     Domain,
     GaussianBeamSource,
     Geometry,
+    Heatmap,
     LineCurrentSource,
     Materials,
     Monitors,
     PlaneMonitor,
     PortSource,
+    SignedAxis,
     Solver,
     SourceType,
 )
-from gsim.fdtd.cloud import CloudWorkflowMixin
+from gsim.fdtd.domain_geometry import resolve_domain_geometry
+from gsim.fdtd.fiber_medium import resolve_fiber_media
 from gsim.fdtd.mesh import generate_mesh
+from gsim.fdtd.metadata import write_metadata
 from gsim.fdtd.models import (
     FDTDConfigError,
     FDTDGeometryError,
     SimulationArtifacts,
 )
-from gsim.fdtd.runtime import RuntimeConfigMixin
-from gsim.fdtd.viz import Axis, ViewerMode
+from gsim.fdtd.monitor_bounds import monitor_region_nm
+from gsim.fdtd.monitor_names import resolve_monitor_name
+from gsim.fdtd.visualization import VisualizationMixin
+
+# Flat constructor arguments of the original API, as (concern, field).
+# wavelength_halfspan_um is translated separately: it doubles into a span.
+_LEGACY_FIELDS: dict[str, tuple[str, str]] = {
+    "mesh_size_nm": ("geometry", "mesh_size_nm"),
+    "geometry_tolerance_nm": ("geometry", "geometry_tolerance_nm"),
+    "background_material": ("materials", "background"),
+    "wavelength_um": ("source", "wavelength_um"),
+    "num_wavelengths": ("source", "num_wavelengths"),
+    "default_port": ("source", "port"),
+    "vertical_port_axis": ("source", "vertical_axis"),
+    "vertical_port_aperture_width_um": ("source", "vertical_aperture_width_um"),
+    "vertical_port_waist_radius_um": ("source", "vertical_waist_radius_um"),
+    "padding": ("domain", "padding"),
+    "padding_x": ("domain", "padding_x"),
+    "padding_y": ("domain", "padding_y"),
+    "padding_z": ("domain", "padding_z"),
+    "pml_cells": ("domain", "pml_cells"),
+    "x_bounds": ("domain", "x_bounds"),
+    "y_bounds": ("domain", "y_bounds"),
+    "z_bounds": ("domain", "z_bounds"),
+    "nanometers_per_cell": ("solver", "cell_size_nm"),
+    "max_timesteps": ("solver", "max_timesteps"),
+    "energy_decay_fraction": ("solver", "energy_decay_fraction"),
+    "max_wall_seconds": ("solver", "max_wall_seconds"),
+}
 
 
 def _source_from_value(value: SourceType | Mapping[str, Any] | None) -> SourceType:
@@ -69,10 +105,16 @@ def _source_from_value(value: SourceType | Mapping[str, Any] | None) -> SourceTy
 class _PdkWithMaterialOverrides:
     """Delegate to a PDK while exposing merged project material cards."""
 
-    def __init__(self, pdk: Any, material_cards: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        pdk: Any,
+        material_cards: Mapping[str, Any],
+        material_aliases: Mapping[str, str],
+    ) -> None:
         """Wrap a PDK and expose the merged material-card mapping."""
         self._pdk = pdk
         self.material_cards = material_cards
+        self.material_aliases = material_aliases
 
     def __getattr__(self, name: str) -> Any:
         """Delegate unknown attributes to the wrapped PDK."""
@@ -94,8 +136,10 @@ def _constant_material_card(name: str, refractive_index: float) -> Any:
     )
 
 
-class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
+class Simulation(CloudJobMixin, VisualizationMixin):
     """Configure, serialize, and run a GDSFactory FDTD simulation."""
+
+    _cloud_job_type = "fdtd"
 
     def __init__(
         self,
@@ -134,13 +178,17 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
         self.solver = Solver.model_validate(solver_data)
         self.geometry.bind(self._resolve_geometry)
         self._resolved: ResolvedPassivePcell | None = None
-        self._job_id: str | None = None
-        self._input_hash: str | None = None
-        self._config_dir: Path | None = None
+        self._clipping_warning_key: tuple[Any, ...] | None = None
         self._last_artifacts: SimulationArtifacts | None = None
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Validate source replacements while keeping concern mutation concise."""
+        if name in _LEGACY_FIELDS:
+            concern, field = _LEGACY_FIELDS[name]
+            raise AttributeError(
+                f"Simulation.{name} is a constructor argument only; "
+                f"set simulation.{concern}.{field} instead."
+            )
         if name == "source" and hasattr(self, "source"):
             value = _source_from_value(value)
         object.__setattr__(self, name, value)
@@ -164,32 +212,16 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
         solver: dict[str, Any],
     ) -> None:
         """Map the original flat constructor fields into concern objects."""
-        mappings = {
-            "mesh_size_nm": (geometry, "mesh_size_nm"),
-            "geometry_tolerance_nm": (geometry, "geometry_tolerance_nm"),
-            "background_material": (materials, "background"),
-            "wavelength_um": (source, "wavelength_um"),
-            "num_wavelengths": (source, "num_wavelengths"),
-            "default_port": (source, "port"),
-            "vertical_port_axis": (source, "vertical_axis"),
-            "vertical_port_aperture_width_um": (
-                source,
-                "vertical_aperture_width_um",
-            ),
-            "vertical_port_waist_radius_um": (source, "vertical_waist_radius_um"),
-            "background_padding_um": (domain, "padding_um"),
-            "pml_cells": (domain, "pml_cells"),
-            "x_bounds": (domain, "x_bounds"),
-            "y_bounds": (domain, "y_bounds"),
-            "z_bounds": (domain, "z_bounds"),
-            "nanometers_per_cell": (solver, "cell_size_nm"),
-            "max_timesteps": (solver, "max_timesteps"),
-            "energy_decay_fraction": (solver, "energy_decay_fraction"),
-            "max_wall_seconds": (solver, "max_wall_seconds"),
+        targets = {
+            "geometry": geometry,
+            "materials": materials,
+            "source": source,
+            "domain": domain,
+            "solver": solver,
         }
-        for old_name, (target, new_name) in mappings.items():
+        for old_name, (concern, new_name) in _LEGACY_FIELDS.items():
             if old_name in legacy:
-                target.setdefault(new_name, legacy.pop(old_name))
+                targets[concern].setdefault(new_name, legacy.pop(old_name))
         if "wavelength_halfspan_um" in legacy:
             source.setdefault(
                 "wavelength_span_um", 2 * legacy.pop("wavelength_halfspan_um")
@@ -212,6 +244,131 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
         """Cloud job identifier after upload or run."""
         return self._job_id
 
+    def add_monitors(
+        self,
+        *,
+        xy: bool = True,
+        xy_name: str | None = None,
+        z_um: float | None = None,
+        margin_um: float = 0.75,
+    ) -> Self:
+        """Add center-wavelength port intensity images and an optional XY field image.
+
+        Args:
+            xy: Include a component-wide XY field image (default: True).
+            xy_name: XY image name. Use field_xy for new code. None retains
+                overview_xy with a DeprecationWarning during the transition.
+                Ignored when xy is False.
+            z_um: XY image height in micrometers. None uses the resolved geometry's
+                vertical midpoint within any opted-in crop. Ignored when xy is False.
+            margin_um: Nonnegative cladding margin on each side of a port's
+                active cross section, in micrometers (default: 0.75).
+
+        Returns:
+            This simulation, with the diagnostic planes added to its monitors.
+
+        Notes:
+            Optical port windows follow the port width and selected physical
+            bands' active bounds, plus margin_um, three Yee cells inward from
+            each port. Preview and output windows are cropped to the domain
+            without changing the requested settings.
+            Each plane records only the source center wavelength,
+            without additional flux measurements. Guided S-parameter measurements
+            remain implicit. Existing monitors are preserved; duplicate names
+            raise ValueError before any planes are added. This method does not
+            mesh, submit or run a simulation.
+        """
+        if not isfinite(margin_um) or margin_um < 0:
+            raise ValueError("margin_um must be finite and nonnegative")
+        resolved = self._resolve_geometry()
+        wavelength_um = self.source.wavelength_um
+        offset_um = 3 * self.solver.cell_size_nm / 1000
+        planes: list[PlaneMonitor] = []
+        for port in resolved.ports.values():
+            if port.port_type != "optical":
+                continue
+            nx, ny, _ = port.normal
+            if port.layer_key is None:
+                raise FDTDGeometryError(
+                    f"Optical port {port.name!r} has no owning layer"
+                )
+            owners = [resolved.layers[key] for key in port.physical_layer_keys]
+            z_lower, z_upper = port.z_bounds or (
+                min(layer.z_bounds[0] for layer in owners),
+                max(layer.z_bounds[1] for layer in owners),
+            )
+            width_um = port.width + 2 * margin_um
+            height_um = z_upper - z_lower + 2 * margin_um
+            normal: SignedAxis = (
+                ("+x" if nx > 0 else "-x") if nx else ("+y" if ny > 0 else "-y")
+            )
+            planes.append(
+                PlaneMonitor(
+                    name=f"port_{port.name}",
+                    center_um=(
+                        port.center[0] - nx * offset_um,
+                        port.center[1] - ny * offset_um,
+                        (z_lower + z_upper) / 2,
+                    ),
+                    size_um=(0, width_um, height_um)
+                    if nx
+                    else (width_um, 0, height_um),
+                    normal=normal,
+                    flux=False,
+                    wavelengths_um=[wavelength_um],
+                    heatmap=Heatmap(
+                        quantity="intensity", wavelengths_um=[wavelength_um]
+                    ),
+                )
+            )
+        if xy:
+            if z_um is None:
+                low, high = resolved.bounds[0][2], resolved.bounds[1][2]
+                z_bounds = (
+                    self.domain.explicit_z_bounds if self.domain.clip_geometry else None
+                ) or resolved.port_z_bounds
+                if z_bounds is not None:
+                    low = max(low, z_bounds[0])
+                    high = min(high, z_bounds[1])
+                z_um = (low + high) / 2
+            component = resolved.component
+            planes.append(
+                PlaneMonitor(
+                    name="overview_xy" if xy_name is None else xy_name,
+                    center_um=(component.dx, component.dy, z_um),
+                    size_um=(component.dxsize, component.dysize, 0),
+                    normal="+z",
+                    flux=False,
+                    wavelengths_um=[wavelength_um],
+                    heatmap=Heatmap(
+                        quantity="intensity", wavelengths_um=[wavelength_um]
+                    ),
+                )
+            )
+        existing_names = {monitor.name for monitor in self.monitors}
+        for plane in planes:
+            if resolve_monitor_name(plane.name, existing_names) in existing_names:
+                raise ValueError(f"monitor {plane.name!r} already exists")
+            existing_names.add(plane.name)
+        if self.domain.clip_geometry or resolved.port_z_bounds is not None:
+            bounds = self._background_bounds_nm()
+            for plane in planes:
+                monitor_region_nm(plane, bounds, warn=False)
+        if xy and xy_name is None:
+            warnings.warn(
+                "The default XY monitor name 'overview_xy' is deprecated and "
+                "will change to 'field_xy' no earlier than 0.11.0 and only after "
+                "at least two feature releases and 12 months have passed since "
+                "the first released warning. "
+                "Pass xy_name='field_xy' to adopt the new name, or "
+                "xy_name='overview_xy' to retain the existing generated name.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        for plane in planes:
+            self.monitors.add(plane)
+        return self
+
     def _resolve_geometry(self) -> ResolvedPassivePcell:
         """Resolve current geometry at the current source wavelength."""
         if self.geometry.component is None:
@@ -219,11 +376,17 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
                 "No geometry is configured. Call Simulation.geometry(...) first."
             )
         pdk = self._pdk_for_resolution()
-        self._resolved = resolve_passive_pcell(
-            self.geometry.component,
+        self._resolved = resolve_domain_geometry(
+            self.geometry,
             pdk=pdk,
-            settings=self.geometry.settings,
             wavelength_um=self.source.wavelength_um,
+            domain=self.domain,
+            background_material=self.materials.background,
+        )
+        from gsim.fdtd.geometry_clipping import warn_geometry_clipping
+
+        self._clipping_warning_key = warn_geometry_clipping(
+            self._resolved, self.geometry, self.domain, self._clipping_warning_key
         )
         return self._resolved
 
@@ -236,26 +399,46 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
             if self.pdk is None
             else getattr(self.pdk, "PDK", self.pdk)
         )
-        cards = dict(get_project_material_cards(self.pdk))
+        cards = dict(get_project_material_cards(self.pdk, include_aliases=False))
         cards.update(
             {
                 name: _constant_material_card(name, material.refractive_index)
-                for name, material in self.materials.overrides.items()
+                for name, material in self._canonical_material_overrides().items()
             }
         )
-        return _PdkWithMaterialOverrides(pdk_object, cards)
+        return _PdkWithMaterialOverrides(
+            pdk_object, cards, get_project_material_aliases(self.pdk)
+        )
+
+    @property
+    def _background_material_name(self) -> str:
+        """Use the same canonical background for geometry and generated inputs."""
+        return canonical_material_name(self.materials.background, self.pdk)
+
+    def _canonical_material_overrides(self) -> dict[str, Any]:
+        """Keep legacy override names working with canonical PDK layer names."""
+        overrides = {}
+        for name, material in self.materials.overrides.items():
+            canonical = canonical_material_name(name, self.pdk)
+            if canonical in overrides and overrides[canonical] != material:
+                raise FDTDConfigError(
+                    f"Conflicting material overrides for {canonical!r}."
+                )
+            overrides[canonical] = material
+        return overrides
 
     def _material_snapshots(self) -> dict[str, MaterialSnapshot]:
         """Resolve project-first materials, then apply explicit index overrides."""
         snapshots = dict(self.resolved.materials)
-        background = self.materials.background
+        background = self._background_material_name
+        overrides = self._canonical_material_overrides()
         if background not in snapshots:
             try:
                 project_cards = dict(get_project_material_cards(self.pdk))
-                if background in self.materials.overrides:
+                if background in overrides:
                     project_cards[background] = _constant_material_card(
                         background,
-                        self.materials.overrides[background].refractive_index,
+                        overrides[background].refractive_index,
                     )
                 snapshots[background] = resolve_material_snapshot(
                     background,
@@ -266,7 +449,7 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
                 raise FDTDConfigError(
                     f"Could not resolve background material {background!r}: {error}"
                 ) from error
-        for name, material in self.materials.overrides.items():
+        for name, material in overrides.items():
             if name not in snapshots:
                 raise FDTDConfigError(
                     f"Material override {name!r} is not used by the geometry "
@@ -276,8 +459,15 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
                 snapshots[name],
                 refractive_index=material.refractive_index,
                 extinction_coefficient=0.0,
+                card=_constant_material_card(name, material.refractive_index),
             )
         return snapshots
+
+    def _prepare_upload_dir(self) -> Path:
+        """Write the cloud artifacts to a fresh staging directory."""
+        directory = Path(mkdtemp(prefix="fdtd_"))
+        self.write(directory)
+        return directory
 
     def write(self, output_dir: str | Path) -> SimulationArtifacts:
         """Write ``mesh.msh`` and ``config.json`` for cloud execution."""
@@ -290,129 +480,43 @@ class Simulation(CloudWorkflowMixin, RuntimeConfigMixin):
         config_path = directory / "config.json"
         material_snapshots = self._material_snapshots()
         self._validate_explicit_domain_contents()
+        self._validate_monitor_regions()
         manifest = generate_mesh(
             resolved,
             mesh_path,
-            background_material=self.materials.background,
-            background_padding_um=self.domain.padding_um,
+            background_material=self._background_material_name,
+            padding=self.domain.padding,
+            padding_x=self.domain.padding_x,
+            padding_y=self.domain.padding_y,
+            padding_z=self.domain.padding_z,
             mesh_size_nm=self.geometry.mesh_size_nm,
             geometry_tolerance_nm=self.geometry.geometry_tolerance_nm,
             x_bounds=self.domain.x_bounds,
             y_bounds=self.domain.y_bounds,
-            z_bounds=self.domain.z_bounds,
+            z_bounds=self.domain.explicit_z_bounds,
+            clip_geometry=self.domain.clip_geometry,
         )
         config = self._config(manifest, material_snapshots)
+        resolve_fiber_media(
+            config,
+            mesh_path,
+            manifest,
+            material_snapshots,
+            monitors=self.monitors,
+            source=self.source,
+        )
         config_path.write_text(
             config.model_dump_json(indent=2, exclude_none=True) + "\n",
             encoding="utf8",
+            newline="\n",
         )
+        write_metadata(manifest, config, mesh_path)
         self._last_artifacts = SimulationArtifacts(
             mesh_path=mesh_path,
             config_path=config_path,
             manifest=manifest,
         )
         return self._last_artifacts
-
-    def _plot_viewer(
-        self,
-        *,
-        mode: ViewerMode,
-        axis: Axis = "z",
-        position_um: float | None = None,
-        show_groups: Sequence[str] | None = None,
-        hide_groups: Sequence[str] = (),
-        zoom_to_cursor: bool = True,
-        height: int = 600,
-    ) -> Any:
-        """Render the current or a temporary mesh with the FDTD viewer."""
-        from gsim.fdtd.viz import plot_mesh
-
-        if (
-            self._last_artifacts is not None
-            and self._last_artifacts.mesh_path.is_file()
-        ):
-            return plot_mesh(
-                self._last_artifacts.mesh_path,
-                mode=mode,
-                axis=axis,
-                position_um=position_um,
-                show_groups=show_groups,
-                hide_groups=hide_groups,
-                zoom_to_cursor=zoom_to_cursor,
-                cell_size_nm=self.solver.cell_size_nm,
-                pml_cells=self.domain.pml_cells,
-                height=height,
-            )
-
-        previous_artifacts = self._last_artifacts
-        with TemporaryDirectory(prefix="gsim-fdtd-view-") as directory:
-            try:
-                artifacts = self.write(directory)
-                return plot_mesh(
-                    artifacts.mesh_path,
-                    mode=mode,
-                    axis=axis,
-                    position_um=position_um,
-                    show_groups=show_groups,
-                    hide_groups=hide_groups,
-                    zoom_to_cursor=zoom_to_cursor,
-                    cell_size_nm=self.solver.cell_size_nm,
-                    pml_cells=self.domain.pml_cells,
-                    height=height,
-                )
-            finally:
-                self._last_artifacts = previous_artifacts
-
-    def plot_3d(
-        self,
-        *,
-        show_mesh: bool = False,
-        show_groups: Sequence[str] | None = None,
-        hide_groups: Sequence[str] = (),
-        zoom_to_cursor: bool = True,
-        height: int = 600,
-    ) -> Any:
-        """Show the 3D geometry, optionally with Gmsh surface edges."""
-        return self._plot_viewer(
-            mode="mesh" if show_mesh else "surface",
-            show_groups=show_groups,
-            hide_groups=hide_groups,
-            zoom_to_cursor=zoom_to_cursor,
-            height=height,
-        )
-
-    def plot_2d(
-        self,
-        *,
-        axis: Axis = "z",
-        position_um: float | None = None,
-        show_mesh: bool = False,
-        show_groups: Sequence[str] | None = None,
-        hide_groups: Sequence[str] = (),
-        zoom_to_cursor: bool = True,
-        height: int = 600,
-    ) -> Any:
-        """Show a filled cross-section, optionally with intersected cell edges."""
-        position_um = self._default_slice_position(axis, position_um)
-        return self._plot_viewer(
-            mode="mesh_slice" if show_mesh else "slice",
-            axis=axis,
-            position_um=position_um,
-            show_groups=show_groups,
-            hide_groups=hide_groups,
-            zoom_to_cursor=zoom_to_cursor,
-            height=height,
-        )
-
-    def _default_slice_position(
-        self, axis: Axis, position_um: float | None
-    ) -> float | None:
-        """Prefer the configured geometry midpoint over the padded domain center."""
-        if position_um is not None or self._resolved is None:
-            return position_um
-        axis_index = {"x": 0, "y": 1, "z": 2}[axis]
-        lower, upper = self.resolved.bounds
-        return (lower[axis_index] + upper[axis_index]) / 2
 
 
 __all__ = ["Simulation"]
