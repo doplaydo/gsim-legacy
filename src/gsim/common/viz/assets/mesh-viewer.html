@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <link rel="icon" href="data:," />
-    <title>GDSFactory FDTD mesh viewer</title>
+    <title>GDSFactory mesh viewer</title>
     <style>
       :root {
         color-scheme: dark;
@@ -101,10 +101,25 @@
       button.group-button {
         background: var(--group-color);
         color: var(--group-text-color, #101216);
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
       }
       button.group-button.off {
         background: #343a46;
         color: #9aa5b5;
+      }
+      .group-name {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .group-type {
+        flex: 0 0 auto;
+        font-size: 9px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        opacity: 0.7;
       }
       #panel-toggle {
         width: 100%;
@@ -234,7 +249,7 @@
           aria-label="Collapse controls"
           title="Collapse controls"
         >
-          <span class="panel-title">GDSFactory FDTD</span>
+          <span id="viewer-title" class="panel-title">GDSFactory Mesh</span>
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path
               d="m5 7.5 5 5 5-5"
@@ -380,7 +395,7 @@
 
       const meshText = __GSIM_MESH_DATA__;
       const options = __GSIM_VIEW_OPTIONS__;
-      const NM_TO_UM = 1e-3;
+      const meshUnitUm = options.meshUnitUm;
       const isSlice = options.mode === "slice" || options.mode === "mesh_slice";
       const showEdges =
         options.mode === "mesh" || options.mode === "mesh_slice";
@@ -402,14 +417,16 @@
         -1.5,
         1.8,
       ).normalize();
-      const physicalGroupPalette = [0x58c7a3, 0xff7a7a];
-      const largestGroupColor = 0xb8b2b0;
+      const physicalGroupPalette = options.colorPalette;
       const physicalGroupColors = new Map();
       const panel = document.getElementById("panel");
       const panelToggle = document.getElementById("panel-toggle");
+      const viewerTitle = document.getElementById("viewer-title");
       const zoomPointer = document.getElementById("zoom-pointer");
       const zoomCenter = document.getElementById("zoom-center");
       const orientationGizmo = document.getElementById("orientation-gizmo");
+      document.title = `${options.title} mesh viewer`;
+      viewerTitle.textContent = options.title;
       orientationGizmo.hidden = isSlice;
       zoomPointer.checked = options.zoomToCursor !== false;
       zoomCenter.checked = !zoomPointer.checked;
@@ -506,7 +523,7 @@
             const parts = lines[index++].trim().split(/\s+/).map(Number);
             nodes.set(
               parts[0],
-              parts.slice(1, 4).map((value) => value * NM_TO_UM),
+              parts.slice(1, 4).map((value) => value * meshUnitUm),
             );
           }
         } else {
@@ -525,7 +542,7 @@
                 .map(Number);
               nodes.set(
                 tags[i],
-                point.map((value) => value * NM_TO_UM),
+                point.map((value) => value * meshUnitUm),
               );
             }
           }
@@ -533,6 +550,8 @@
 
         const triangles = [];
         const tetrahedra = [];
+        const triangleElementTypes = new Set([2, 9, 20, 21, 22, 23, 24, 25]);
+        const tetrahedronElementTypes = new Set([4, 11, 29, 30, 31]);
         index = sectionStart(lines, "$Elements");
         if (major === 2) {
           const count = Number(lines[index++]);
@@ -542,12 +561,12 @@
             const tagCount = parts[2];
             const nodeStart = 3 + tagCount;
             const physicalTag = tagCount ? parts[3] : 0;
-            if (type === 2)
+            if (triangleElementTypes.has(type))
               triangles.push({
                 group: `2_${physicalTag}`,
                 nodes: parts.slice(nodeStart, nodeStart + 3),
               });
-            if (type === 4)
+            if (tetrahedronElementTypes.has(type))
               tetrahedra.push({
                 group: `3_${physicalTag}`,
                 nodes: parts.slice(nodeStart, nodeStart + 4),
@@ -562,12 +581,12 @@
               entityGroups.get(`${dimension}_${entityTag}`) ?? 0;
             for (let i = 0; i < count; i++) {
               const parts = lines[index++].trim().split(/\s+/).map(Number);
-              if (type === 2)
+              if (triangleElementTypes.has(type))
                 triangles.push({
                   group: `2_${physicalTag}`,
                   nodes: parts.slice(1, 4),
                 });
-              if (type === 4)
+              if (tetrahedronElementTypes.has(type))
                 tetrahedra.push({
                   group: `3_${physicalTag}`,
                   nodes: parts.slice(1, 5),
@@ -610,7 +629,12 @@
         // Ports overlay material faces, which must remain when a port is hidden.
         const explicitKeys = new Set(
           mesh.triangles
-            .filter((triangle) => !isPortGroup(mesh, triangle.group))
+            .filter(
+              (triangle) =>
+                shouldInclude(mesh, triangle.group) &&
+                !isInternalGroup(mesh, triangle.group) &&
+                !isPortGroup(mesh, triangle.group),
+            )
             .map((triangle) => faceKey(...triangle.nodes)),
         );
         const faces = new Map();
@@ -621,6 +645,7 @@
           [1, 2, 3, 0],
         ];
         for (const tet of mesh.tetrahedra) {
+          if (!shouldInclude(mesh, tet.group)) continue;
           for (const indices of tetFaces) {
             const nodes = orientedTetFace(tet, indices, mesh.nodes);
             const key = faceKey(...nodes);
@@ -629,20 +654,28 @@
           }
         }
         const groups = new Map();
+        const covered = new Map();
         for (const [key, owners] of faces) {
           const distinct = new Set(owners.map((owner) => owner.group));
-          if (explicitKeys.has(key)) continue;
+          const target = explicitKeys.has(key) ? covered : groups;
           if (owners.length === 1 || distinct.size > 1) {
             for (const group of distinct) {
               const owner = owners.find(
                 (candidate) => candidate.group === group,
               );
-              addFace(groups, group, owner.nodes);
+              addFace(target, group, owner.nodes);
             }
           }
         }
-        for (const triangle of mesh.triangles)
-          addFace(groups, triangle.group, triangle.nodes);
+        // The outer boundary starts hidden. A material whose faces are all
+        // covered by surface groups keeps its own, or nothing would show it.
+        if (options.filterInternalGroups)
+          for (const [group, surface] of covered)
+            if (!groups.has(group)) groups.set(group, surface);
+        for (const triangle of mesh.triangles) {
+          if (shouldInclude(mesh, triangle.group))
+            addFace(groups, triangle.group, triangle.nodes);
+        }
         return groups;
       }
 
@@ -702,6 +735,7 @@
       function slicedGroups(mesh, position) {
         const groups = new Map();
         for (const tet of mesh.tetrahedra) {
+          if (!shouldInclude(mesh, tet.group)) continue;
           const polygon = slicePolygon(tet, mesh.nodes, axisIndex, position);
           if (!polygon.length) continue;
           if (!groups.has(tet.group))
@@ -725,24 +759,33 @@
       }
 
       function isPortGroup(mesh, group) {
-        return groupName(mesh, group).toLowerCase().startsWith("port_");
+        const name = groupName(mesh, group);
+        return options.portGroupPrefixes.some((prefix) =>
+          name.startsWith(prefix),
+        );
       }
 
       function colorFor(mesh, group) {
         const color = groupStyle(mesh, group).color;
         if (color !== undefined) return new THREE.Color(color);
-        if (isPortGroup(mesh, group)) return new THREE.Color(0xf4f7fb);
-        if (group === currentLargestGroup)
-          return new THREE.Color(largestGroupColor);
-        if (!physicalGroupColors.has(group)) {
+        if (isPortGroup(mesh, group)) {
+          if (options.portColor !== null)
+            return new THREE.Color(options.portColor);
+        }
+        if (group === currentLargestGroup) {
+          if (options.largestGroupColor !== null)
+            return new THREE.Color(options.largestGroupColor);
+        }
+        const displayGroup = displayGroupKey(mesh, group);
+        if (!physicalGroupColors.has(displayGroup)) {
           physicalGroupColors.set(
-            group,
+            displayGroup,
             physicalGroupPalette[
               physicalGroupColors.size % physicalGroupPalette.length
             ],
           );
         }
-        return new THREE.Color(physicalGroupColors.get(group));
+        return new THREE.Color(physicalGroupColors.get(displayGroup));
       }
 
       function groupTextColor(color) {
@@ -756,18 +799,69 @@
         return mesh.names.get(group) ?? `Group ${group}`;
       }
 
-      function shouldShow(mesh, group) {
+      function groupType(group) {
+        return group.startsWith("3_") ? "volume" : "surface";
+      }
+
+      function displayGroupName(mesh, group) {
         const name = groupName(mesh, group);
-        if (
-          options.hideGroups.includes(name) ||
-          options.hideGroups.includes(group)
-        )
-          return false;
+        if (!options.mergeSurfaceVariants) return name;
+        return group.startsWith("2_") ? name.replace(/_(xy|z)$/, "") : name;
+      }
+
+      function displayGroupKey(mesh, group) {
+        // Without merging, every physical group keeps its own control and color.
+        if (!options.mergeSurfaceVariants) return group;
+        return `${groupType(group)}:${displayGroupName(mesh, group)}`;
+      }
+
+      function isOuterBoundaryGroup(mesh, group) {
+        return (
+          group.startsWith("2_") && groupName(mesh, group).endsWith("__None")
+        );
+      }
+
+      function isInternalGroup(mesh, group) {
+        if (!options.filterInternalGroups) return false;
+        const name = groupName(mesh, group);
+        const lowerName = name.toLowerCase();
+        const isMaterialInterface =
+          group.startsWith("2_") &&
+          name.includes("__") &&
+          !isOuterBoundaryGroup(mesh, group);
+        const isMeshHelper =
+          lowerName.includes("gap_partition") ||
+          lowerName.includes("mesh_helper") ||
+          lowerName.includes("mesh_debug") ||
+          lowerName.startsWith("refinement") ||
+          lowerName.startsWith("debug");
+        return isMaterialInterface || isMeshHelper;
+      }
+
+      function shouldInclude(mesh, group) {
+        return options.includeInternalGroups || !isInternalGroup(mesh, group);
+      }
+
+      function matchesGroup(patterns, mesh, group) {
+        // A group tag such as "3_1" always matches exactly.
+        const name = groupName(mesh, group);
+        const displayName = displayGroupName(mesh, group);
+        return patterns.some((pattern) => {
+          if (pattern === group) return true;
+          if (options.groupMatch === "substring")
+            return name.includes(pattern) || displayName.includes(pattern);
+          return pattern === name || pattern === displayName;
+        });
+      }
+
+      function shouldShow(mesh, group) {
+        if (matchesGroup(options.hideGroups, mesh, group)) return false;
         if (options.showGroups)
-          return (
-            options.showGroups.includes(name) ||
-            options.showGroups.includes(group)
-          );
+          return matchesGroup(options.showGroups, mesh, group);
+        if (options.filterInternalGroups && isOuterBoundaryGroup(mesh, group))
+          return false;
+        if (options.includeInternalGroups && isInternalGroup(mesh, group))
+          return false;
         return groupStyle(mesh, group).visible !== false;
       }
 
@@ -875,7 +969,9 @@
         const color = colorFor(mesh, group);
         const style = groupStyle(mesh, group);
         const opacity =
-          style.opacity ?? (isLargestMaterial ? (isSlice ? 0.55 : 0.35) : 1);
+          style.opacity ??
+          options.groupOpacity ??
+          (isLargestMaterial ? (isSlice ? 0.55 : 0.35) : 1);
         const transparent = opacity < 1;
         // Separate coplanar groups without moving vertices; keep edges in front.
         const surfaceOffset = isPortGroup(mesh, group)
@@ -949,14 +1045,16 @@
               "Yee grid",
               `\u2248 ${yeeGrid.map((value) => value.toLocaleString()).join(" × ")}`,
             ],
-            ["Yee cells", `\u2248 ${totalCells.toLocaleString()}`],
+            [options.cellCountLabel, `\u2248 ${totalCells.toLocaleString()}`],
           );
+        } else if (options.showElementCount) {
+          const elementCount = mesh.tetrahedra.length || mesh.triangles.length;
+          stats.push([options.cellCountLabel, elementCount.toLocaleString()]);
         }
-        const title = document.createElement("div");
-        title.className = "stats-title muted";
-        title.textContent = "Simulation estimate";
-        title.title =
-          "Yee-grid dimensions include aligned interiors, PML, and solver guard cells.";
+        const footerTitle = document.createElement("div");
+        footerTitle.className = "stats-title muted";
+        footerTitle.textContent = options.footerTitle;
+        footerTitle.title = options.footerTooltip;
         const list = document.createElement("dl");
         list.className = "stats-grid";
         for (const [label, value] of stats) {
@@ -966,7 +1064,7 @@
           description.textContent = value;
           list.append(term, description);
         }
-        statsPanel.replaceChildren(title, list);
+        statsPanel.replaceChildren(footerTitle, list);
         statsPanel.hidden = false;
       }
 
@@ -1011,17 +1109,35 @@
       function buildGroupControls(mesh) {
         const container = document.getElementById("groups");
         container.innerHTML = "";
+        const controls = new Map();
         for (const [group, root] of groupRoots) {
+          const key = displayGroupKey(mesh, group);
+          if (!controls.has(key))
+            controls.set(key, {
+              group,
+              name: displayGroupName(mesh, group),
+              roots: [],
+            });
+          controls.get(key).roots.push(root);
+        }
+        for (const { group, name: displayName, roots } of controls.values()) {
           const button = document.createElement("button");
           button.className = "group-button";
-          button.textContent = groupName(mesh, group);
+          const name = document.createElement("span");
+          name.className = "group-name";
+          name.textContent = displayName;
+          const type = document.createElement("span");
+          type.className = "group-type";
+          type.textContent = groupType(group);
+          button.append(name, type);
           const color = colorFor(mesh, group);
           button.style.setProperty("--group-color", `#${color.getHexString()}`);
           button.style.setProperty("--group-text-color", groupTextColor(color));
-          button.classList.toggle("off", !root.visible);
+          button.classList.toggle("off", !roots.some((root) => root.visible));
           button.addEventListener("click", () => {
-            root.visible = !root.visible;
-            button.classList.toggle("off", !root.visible);
+            const visible = !roots.some((root) => root.visible);
+            roots.forEach((root) => (root.visible = visible));
+            button.classList.toggle("off", !visible);
           });
           container.appendChild(button);
         }

@@ -38,6 +38,8 @@ reference its numeric `C(V)` is validated against.
 
 ## Visualization
 
+- [`plot_mesh_interactive`][gsim.common.viz.plot_mesh_interactive]
+- [`MeshViewer`][gsim.common.viz.MeshViewer]
 - [`plot_prisms_3d`][gsim.common.viz.plot_prisms_3d]
 - [`plot_prism_slices`][gsim.common.viz.plot_prism_slices]
 - [`create_web_export`][gsim.common.viz.create_web_export]
