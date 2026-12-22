@@ -33,20 +33,24 @@ the same thing — the runtime rather than the model.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import logging
 import os
 import platform
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import tempfile
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.request import Request, urlopen
 from zipfile import ZipFile, is_zipfile
 
@@ -57,6 +61,7 @@ __all__ = [
     "PalaceRuntime",
     "binary_that_ran",
     "install_palace_runtime",
+    "launch_version",
     "local_abort_report",
     "require_palace_binary",
     "resolve_launch",
@@ -64,12 +69,17 @@ __all__ = [
     "resolve_palace_library_dir",
     "resolve_palace_runtime",
     "run_palace",
+    "strip_crack",
 ]
 
 _DEFAULT_BINARY_TAG = "0.18.0"
 _AUTO_DOWNLOAD_ENV = "PALACETOOLKIT_AUTO_DOWNLOAD_BINARY"
 _TAG_ENV = "PALACETOOLKIT_PALACE_CPU_TAG"
 _CACHE_ENV = "PALACETOOLKIT_RUNTIME_DIR"
+
+# Runtimes gsim itself installs. Their directory is named by the tag, so the
+# tag is their version; any other Palace has to be asked.
+_GSIM_RUNTIMES = ("gsim cached runtime", "gsim downloaded runtime")
 
 
 def _is_linux_x86_64() -> bool:
@@ -91,6 +101,46 @@ def _runtime_cache_dir() -> Path:
 def _binary_tag() -> str:
     """Return the Palace CPU runtime version tag to download."""
     return os.environ.get(_TAG_ENV, _DEFAULT_BINARY_TAG).strip() or _DEFAULT_BINARY_TAG
+
+
+def _release(text: str) -> tuple[int, int] | None:
+    """The ``(major, minor)`` of the first release number in ``text``, if any.
+
+    A number with a suffix (``0.18.0-dev``, ``v0.18.0-12-gabc123``) names a
+    build between two releases, so it is not read as a release.
+    """
+    found = re.search(r"(?<![\w.])v?(\d+)\.(\d+)(?:\.\d+)?(?![\w+-]|\.\d)", text)
+    return None if found is None else (int(found.group(1)), int(found.group(2)))
+
+
+def strip_crack(config: dict[str, Any], version: str | None = None) -> dict[str, Any]:
+    """Drop ``Crack`` from the conductor boundaries for a Palace older than 0.19.
+
+    Palace 0.18 checks its configuration against a schema that has no
+    ``Crack`` key and rejects it, and it always cracks, so leaving the key out
+    gives the same model there.
+
+    Args:
+        config: A Palace configuration. It is not modified.
+        version: The Palace version that will read it, from
+            :func:`launch_version`. ``None``, or anything that is not a release
+            number, keeps the key: a schema error is loud, while a thick
+            conductor read as a thin film is silent.
+
+    Returns:
+        ``config`` itself when nothing has to go, otherwise a copy without the
+        key.
+    """
+    release = None if version is None else _release(version)
+    if release is None or release >= (0, 19):
+        return config
+    entries = config.get("Boundaries", {}).get("Conductivity", [])
+    if not any("Crack" in entry for entry in entries):
+        return config
+    stripped = copy.deepcopy(config)
+    for entry in stripped["Boundaries"]["Conductivity"]:
+        entry.pop("Crack", None)
+    return stripped
 
 
 def _binary_wheel_url(tag: str) -> str:
@@ -151,6 +201,13 @@ def install_palace_runtime(force: bool = False, timeout: float = 180.0) -> Path:
     itself is restricted to Linux x86_64 (the only platform the prebuilt
     Palace CPU wheel is provided for).
 
+    A cache written by an older gsim holds only ``bin`` and ``lib``. It is
+    replaced with the full payload, including the ``share`` support files the
+    MPI launcher reads. The replacement reuses a wheel already in
+    ``downloads/``, so it can work offline, and downloads one otherwise. Until
+    the cache is complete it does not resolve, including on other platforms,
+    with auto-download disabled, or with ``download_if_missing=False``.
+
     Returns:
         Path to the cached ``palace`` launcher executable.
 
@@ -162,7 +219,12 @@ def install_palace_runtime(force: bool = False, timeout: float = 180.0) -> Path:
     prefix = _cached_runtime_prefix(tag)
     bin_palace = prefix / "bin" / "palace"
     lib_dir = prefix / "lib"
-    if not force and bin_palace.is_file() and lib_dir.is_dir():
+    if (
+        not force
+        and bin_palace.is_file()
+        and lib_dir.is_dir()
+        and (prefix / "share").is_dir()
+    ):
         _restore_bin_permissions(prefix)
         return bin_palace
 
@@ -215,16 +277,15 @@ def install_palace_runtime(force: bool = False, timeout: float = 180.0) -> Path:
 
         bin_src = payload_root / "bin"
         lib_src = payload_root / "lib"
-        if not bin_src.is_dir() or not lib_src.is_dir():
+        share_src = payload_root / "share"
+        if not bin_src.is_dir() or not lib_src.is_dir() or not share_src.is_dir():
             raise RuntimeError(
-                "Downloaded wheel is missing expected bin/lib runtime directories"
+                "Downloaded wheel is missing expected bin/lib/share runtime directories"
             )
 
         if prefix.exists():
             shutil.rmtree(prefix)
-        prefix.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(bin_src, prefix / "bin")
-        shutil.copytree(lib_src, prefix / "lib")
+        shutil.copytree(payload_root, prefix)
 
     if not bin_palace.is_file():
         raise RuntimeError("Cached runtime install did not produce bin/palace")
@@ -235,7 +296,7 @@ def install_palace_runtime(force: bool = False, timeout: float = 180.0) -> Path:
 def _cached_binary() -> Path | None:
     """Return the cached ``palace`` launcher path, or ``None`` if not present."""
     candidate = _cached_runtime_prefix() / "bin" / "palace"
-    if not candidate.is_file():
+    if not candidate.is_file() or not (candidate.parent.parent / "share").is_dir():
         return None
     _restore_bin_permissions(candidate.parent.parent)
     return candidate
@@ -578,6 +639,9 @@ class PalaceLaunch:
     """The process environment, with a bundled runtime's libraries on
     ``LD_LIBRARY_PATH``."""
     apptainer: bool = False
+    version: str | None = None
+    """The Palace version, when the runtime that was resolved names it;
+    ``None`` when it has to be asked, see :func:`launch_version`."""
 
     @property
     def binary(self) -> str:
@@ -673,6 +737,7 @@ def resolve_launch(
         )
 
     library_dir: Path | None = None
+    version: str | None = None
     if executable is not None:
         exe_path = Path(executable).expanduser().resolve()
     else:
@@ -681,6 +746,8 @@ def resolve_launch(
             exe_path = Path("palace")
         else:
             exe_path, library_dir = found.binary, found.library_dir
+            if found.source in _GSIM_RUNTIMES:
+                version = _binary_tag()
             if verbose:
                 _log_runtime(found)
 
@@ -707,7 +774,42 @@ def resolve_launch(
         logger.debug(
             "Injected LD_LIBRARY_PATH for bundled Palace: %s", env["LD_LIBRARY_PATH"]
         )
-    return PalaceLaunch((str(exe_path),), env)
+    return PalaceLaunch((str(exe_path),), env, version=version)
+
+
+def launch_version(launch: PalaceLaunch, timeout: float = 30.0) -> str | None:
+    """The ``major.minor`` Palace version a launch runs, or ``None`` if unknown.
+
+    gsim's own runtime is named by its tag. Any other Palace, a binary the user
+    installed or a SIF, is asked with ``--version`` and has to answer with a
+    release number such as ``v0.18.0``.
+
+    Args:
+        launch: Which Palace, and how, from :func:`resolve_launch`.
+        timeout: Seconds to wait for the answer.
+
+    Returns:
+        A version such as ``"0.18"``, or ``None`` when Palace does not answer
+        or prints something that is not a release number.
+    """
+    text = launch.version
+    if text is None:
+        try:
+            result = subprocess.run(  # noqa: S603
+                [*launch.command, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env=launch.env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        text = result.stdout or ""
+    release = _release(text)
+    return None if release is None else f"{release[0]}.{release[1]}"
 
 
 def _log_runtime(found: PalaceRuntime) -> None:
@@ -725,6 +827,20 @@ def _log_runtime(found: PalaceRuntime) -> None:
             logger.info(version.stdout.strip())
 
 
+def _launcher_not_found(launch: PalaceLaunch) -> RuntimeError:
+    """Explain a launcher that could not be started."""
+    if launch.apptainer:
+        return RuntimeError(
+            "Apptainer not found. Install Apptainer to run local simulations "
+            "with use_apptainer=True."
+        )
+    return RuntimeError(
+        "Palace executable not found. Install Palace directly or provide "
+        "correct path via palace_executable parameter, "
+        "or set PALACE_EXECUTABLE environment variable."
+    )
+
+
 def run_palace(
     launch: PalaceLaunch,
     *,
@@ -733,8 +849,10 @@ def run_palace(
     num_threads: int | None = None,
     verbose: bool = True,
     emit: Callable[[str], None] | None = None,
+    log_path: str | Path | None = None,
+    config: str = "config.json",
 ) -> None:
-    """Run Palace on the ``config.json`` in ``cwd``.
+    """Run Palace on a configuration file in ``cwd``.
 
     Args:
         launch: Which Palace, and how, from :func:`resolve_launch`.
@@ -743,40 +861,80 @@ def run_palace(
         num_threads: OpenMP threads, when set.
         verbose: Stream Palace's output line by line through ``emit``.
         emit: Where streamed lines go; defaults to this module's logger.
+        log_path: Optional file for combined solver stdout and stderr, also
+            retained when the run fails or verbose output is disabled. A
+            relative path is resolved against the current working directory,
+            not ``cwd``. Written as UTF-8 with LF line endings. An existing
+            file is replaced only once the run has started, so a launch that
+            fails leaves an earlier log intact.
+        config: Name of the configuration file in ``cwd``.
 
     Raises:
         subprocess.CalledProcessError: If Palace exits nonzero, carrying the
             tail of its output on ``stderr``.
+        FileNotFoundError: If ``cwd`` is not an existing directory.
+        OSError: If ``log_path`` cannot be created or opened for writing,
+            raised unchanged after the started process is killed.
         RuntimeError: If the launcher itself cannot be found.
     """
     emit = emit or logger.info
     cmd = [*launch.command, "-np", str(num_processes)]
     if num_threads is not None:
         cmd.extend(["-nt", str(num_threads)])
-    cmd.append("config.json")
+    cmd.append(config)
     if verbose:
         how = "via Apptainer" if launch.apptainer else "directly"
         emit(f"Running Palace simulation in {cwd} {how}")
         emit(f"Command: {' '.join(cmd)}")
         emit(f"Processes: {num_processes}")
 
+    if not Path(cwd).is_dir():
+        msg = f"Simulation directory not found: {cwd}"
+        raise FileNotFoundError(msg)
+
+    log_file = None
+    log_file_path = Path(log_path) if log_path is not None else None
     try:
-        if verbose:
-            streamed_lines: list[str] = []
-            with subprocess.Popen(  # noqa: S603
-                cmd,
-                cwd=cwd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=launch.env,
-            ) as process:
+        if verbose or log_file_path is not None:
+            # Only the tail is reported on failure; the full output is already
+            # streamed to ``emit`` or the log file.
+            tail: deque[str] = deque(maxlen=_FAILURE_OUTPUT_TAIL_LINES)
+            try:
+                launched = subprocess.Popen(  # noqa: S603
+                    cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=launch.env,
+                )
+            except FileNotFoundError as e:
+                raise _launcher_not_found(launch) from e
+            with launched as process:
+                # Open only once the launcher has started, so a launch that
+                # fails cannot truncate a log from an earlier run. An error
+                # here concerns the log destination and propagates unchanged.
+                if log_file_path is not None:
+                    try:
+                        log_file_path.parent.mkdir(parents=True, exist_ok=True)
+                        log_file = log_file_path.open(
+                            "w", encoding="utf-8", newline="\n"
+                        )
+                    except OSError:
+                        process.kill()
+                        raise
                 if process.stdout is not None:
                     for line in process.stdout:
+                        if log_file is not None:
+                            # Flushed per line so a long run can be followed live.
+                            log_file.write(line)
+                            log_file.flush()
                         line = line.rstrip("\n")
-                        streamed_lines.append(line)
-                        if line:
+                        tail.append(line)
+                        if verbose and line:
                             emit(line)
                 returncode = process.wait()
             if returncode != 0:
@@ -786,32 +944,29 @@ def run_palace(
                     returncode,
                     cmd,
                     output="",
-                    stderr="\n".join(streamed_lines[-_FAILURE_OUTPUT_TAIL_LINES:]),
+                    stderr="\n".join(tail),
                 )
         else:
-            result = subprocess.run(  # noqa: S603
-                cmd,
-                cwd=cwd,
-                check=True,
-                capture_output=True,
-                text=True,
-                env=launch.env,
-            )
+            try:
+                result = subprocess.run(  # noqa: S603
+                    cmd,
+                    cwd=cwd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=launch.env,
+                )
+            except FileNotFoundError as e:
+                raise _launcher_not_found(launch) from e
             if result.stdout:
                 logger.debug(result.stdout)
             if result.stderr:
                 logger.warning(result.stderr)
-    except FileNotFoundError as e:
-        if launch.apptainer:
-            raise RuntimeError(
-                "Apptainer not found. Install Apptainer to run local simulations "
-                "with use_apptainer=True."
-            ) from e
-        raise RuntimeError(
-            "Palace executable not found. Install Palace directly or provide "
-            "correct path via palace_executable parameter, "
-            "or set PALACE_EXECUTABLE environment variable."
-        ) from e
+    finally:
+        if log_file is not None:
+            log_file.close()
 
 
 # Return codes carry POSIX signal numbers, even on a Windows host whose own

@@ -68,7 +68,9 @@ class DrivenSim(_PalaceSimBase):
     two_terminal_ports: list[TwoTerminalPortConfig] = Field(default_factory=list)
     terminals: None = None
 
-    absorbing_boundary: bool = True
+    # None: absorbing, except PEC when the sim has wave ports (see _outer_wall).
+    absorbing_boundary: bool | None = None
+    metallic_boundaries: bool = False
 
     solver: DrivenSolverConfig = Field(default_factory=DrivenSolverConfig)
 
@@ -85,6 +87,10 @@ class DrivenSim(_PalaceSimBase):
         """Replace driven settings through their deprecated top-level name."""
         warn_legacy_solver_setting("sim.driven", "sim.solver.driven")
         self._set_problem_settings("driven", value)
+
+    def _can_reuse_mesh(self) -> bool:
+        """Driven and eigenmode sims can share one mesh between them."""
+        return True
 
     # -------------------------------------------------------------------------
     # Cloud run (narrowed return type)
@@ -146,7 +152,7 @@ class DrivenSim(_PalaceSimBase):
         compute_s_params: bool = True,
         reference_impedance: float = 50.0,
         excitation_port: str | None = None,
-        waveport_boundary: Literal["pec", "inherit"] = "pec",
+        waveport_boundary: Literal["pec", "inherit"] = "inherit",
         save_step: int = 0,
         save_fields_at: list[float] | None = None,
         save_freq: str | None = None,
@@ -178,10 +184,14 @@ class DrivenSim(_PalaceSimBase):
             compute_s_params: Compute S-parameters
             reference_impedance: Reference impedance for S-params (Ohms)
             excitation_port: Port to excite (None = first port)
-            waveport_boundary: Numeric port boundary policy: ``"pec"``
-                (default) approximates conductivity, impedance and absorbing
-                boundaries as PEC in the port eigenproblem; ``"inherit"``
-                keeps those physical conditions. Does not change 3D boundaries.
+            waveport_boundary: Numeric port boundary policy. ``"inherit"``
+                (default since 0.11.0) keeps the conductivity, impedance and
+                absorbing conditions in the port eigenproblem, so the port
+                mode carries the same loss as the 3D line. ``"pec"``
+                approximates them as PEC there: about twice as fast, but the
+                port mode then mismatches the lossy line and adds a small
+                spurious reflection. It was the default before 0.11.0. Does
+                not change 3D boundaries.
             save_step: Save fields every N frequency steps for ParaView
                 (0 = disabled)
             save_fields_at: Specific frequencies (Hz) at which to save

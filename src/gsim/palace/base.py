@@ -5,9 +5,6 @@ types — DrivenSim, EigenmodeSim, ElectrostaticSim and BoundaryModeSim:
 geometry and stack configuration, meshing, config generation, and the
 local run, including what a run that dies on a signal means.
 :class:`_PalaceSimBase` declares, once, the state those methods share.
-
-:class:`MeshSourceMixin` is the same surface for a simulation that does
-not mesh for itself but delegates to one that does.
 """
 
 from __future__ import annotations
@@ -23,11 +20,15 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from gsim.common import Geometry, LayerStack
 from gsim.common.cloud import CloudJobMixin
+from gsim.palace._margins import normalize_margin
+from gsim.palace._mesh_reuse import PORT_LISTS
+from gsim.palace._superconductor import SuperconductorConfig
 from gsim.palace.models import (
     CPWPortConfig,
     ImpedanceBoundaryConfig,
     MaterialConfig,
     MeshConfig,
+    MeshGrading,
     PortConfig,
     RefinementConfig,
     SymmetryPlaneConfig,
@@ -42,11 +43,20 @@ from gsim.palace.models.results import (
     format_mesh_distortion,
     mesh_identity_lines,
 )
+from gsim.palace.ports.config import PortType
 from gsim.palace.solver_settings import SolverSettingsMixin
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    import plotly.graph_objects as go
     from gdsfactory.component import Component
 
+    from gsim.palace._mesh_fingerprint import PortDeclaration
+    from gsim.palace.estimate import ResourceEstimate
+    from gsim.palace.mesh.geometry import GeometryData
+    from gsim.palace.mesh.nets import Nets
+    from gsim.palace.ports.config import PalacePort
     from gsim.palace.results import PalaceTextResults, SParams
 
 logger = logging.getLogger(__name__)
@@ -84,6 +94,34 @@ _MIN_DOFS_PER_RANK = 50_000
 _MAX_DIRECT_SOLVE_RANKS = 4
 
 
+def _cell_count(mesh_stats: dict) -> int:
+    """Count the cells that carry the unknowns of a mesh.
+
+    A 3D mesh has tetrahedra in ``elements`` next to its surface, line and
+    point elements, and the heuristics below take ``elements`` as it is. A 2D
+    mesh has none: its unknowns live on the triangles, so the line elements of
+    the conductors and of the boundary and its points must not be counted.
+
+    Args:
+        mesh_stats: Mesh statistics. ``elements_by_type`` names the Gmsh
+            element types; without it every element is counted.
+
+    Returns:
+        The number of triangles and quadrangles of a 2D mesh, otherwise the
+        number of elements.
+    """
+    elements = int(mesh_stats.get("elements") or 0)
+    by_type = mesh_stats.get("elements_by_type")
+    if mesh_stats.get("tetrahedra") or not by_type:
+        return elements
+    cells = sum(
+        int(count)
+        for name, count in by_type.items()
+        if str(name).startswith(("Triangle", "Quadrangle"))
+    )
+    return cells or elements
+
+
 def _estimate_dofs(mesh_stats: dict) -> int | None:
     """Estimate total unknowns from mesh statistics.
 
@@ -92,7 +130,7 @@ def _estimate_dofs(mesh_stats: dict) -> int | None:
     """
     if not mesh_stats:
         return None
-    elements = mesh_stats.get("elements") or 0
+    elements = _cell_count(mesh_stats)
     if not elements:
         return None
     is_3d = bool(mesh_stats.get("tetrahedra"))
@@ -174,142 +212,205 @@ def _wrote_solver_output(postpro_dir: Path) -> bool:
     )
 
 
-class MeshSourceMixin:
-    """The configuration and mesh reads of whoever holds the mesh.
+# set_stack options only the PDK-authoritative path reads
+_PDK_AUTHORITATIVE_OPTIONS = frozenset(
+    {"pdk_authoritative", "dielectrics", "role_overrides", "use_pdk_overlay"}
+)
 
-    A simulation that does not mesh for itself still has to be
-    configured like one and asked the same questions afterwards: give it
-    a geometry, a stack, a Cross-section and its contacts, then ask
-    where the mesh landed and what groups it carries. A charge-transport
-    sim is that case — it delegates every one of them to a
-    :class:`~gsim.palace.BoundaryModeSim` it owns — and hand-mirroring
-    the surface is how the two drift apart.
 
-    Subclasses name the simulation that actually holds the mesh through
-    :meth:`_mesh_source`, and say whether it exists yet through
-    :meth:`_mesh_source_or_none`: the setters build it, the readers
-    answer for an unconfigured simulation rather than building one to
-    ask. The guard names the concrete class, so a user reads the sim
-    they called, not the delegate they never saw.
+def _resolve_pdk_authoritative_stack(
+    stack_kwargs: Mapping[str, Any],
+    materials: Mapping[str, MaterialConfig],
+    component: Any,
+    airbox_config: Mapping[str, Any] | None,
+) -> LayerStack:
+    """Build a stack directly from the PDK LayerStack (gsim#230).
+
+    No synthetic geometry and no silent material fallbacks. ``stack_kwargs`` is
+    only read: if resolution raises, a caller that follows the error's advice
+    (e.g. calls set_airbox() and retries) still resolves through this path.
+
+    Args:
+        stack_kwargs: Arguments recorded by ``set_stack``.
+        materials: Material overrides recorded by ``set_material``.
+        component: The gdsfactory component, or None.
+        airbox_config: The ``set_airbox`` settings, or None.
+
+    Returns:
+        LayerStack object for mesh generation
+
+    Raises:
+        ValueError: If the stack has no bulk dielectric region and no airbox
+            is configured.
     """
+    from gsim.common.pdk import resolve_layer_stack
+    from gsim.common.stack.materials import MATERIAL_ALIASES
+    from gsim.palace.stack import build_palace_layer_stack
 
-    def _mesh_source(self) -> Any:
-        """The simulation that owns the mesh, built if it does not exist."""
-        raise NotImplementedError
+    resolved = resolve_layer_stack(
+        component,
+        dielectrics=stack_kwargs.get("dielectrics"),
+        role_overrides=stack_kwargs.get("role_overrides"),
+        use_pdk_overlay=bool(stack_kwargs.get("use_pdk_overlay", True)),
+    )
+    canonical = build_palace_layer_stack(resolved)
 
-    def _mesh_source_or_none(self) -> Any | None:
-        """The simulation that owns the mesh, or ``None`` if never built."""
-        raise NotImplementedError
+    # Apply material overrides to both canonical names and PDK tokens
+    # that resolve to them. Layers retain their original material token.
+    for name, props in materials.items():
+        target = MATERIAL_ALIASES.get(name.lower(), name.lower())
+        for token in canonical.materials:
+            if MATERIAL_ALIASES.get(token.lower(), token.lower()) == target:
+                canonical.materials[token] = props.to_dict()
+        canonical.materials[name] = props.to_dict()
 
-    def _meshed_mesh_source(self) -> Any:
-        """The mesh source, or the report that nothing has meshed yet."""
-        source = self._mesh_source_or_none()
-        if source is None or not source.has_mesh:
-            raise ValueError(
-                f"No mesh generated for this {type(self).__name__}. Call mesh() first."
-            )
-        return source
+    # Keep stack free of synthetic air regions; Palace airboxes are
+    # generated explicitly from set_airbox().
+    canonical.dielectrics = [
+        d for d in canonical.dielectrics if str(d.get("material", "")).lower() != "air"
+    ]
 
-    # -------------------------------------------------------------------------
-    # Delegated configuration
-    # -------------------------------------------------------------------------
+    if not canonical.dielectrics and not airbox_config:
+        raise ValueError(
+            "PDK-authoritative stack has no bulk dielectric region and "
+            "no airbox is configured, so Palace would fail with "
+            "'No dielectric volumes in mesh'. Pass "
+            "dielectrics=[...] to set_stack() or call set_airbox()."
+        )
+    if not canonical.dielectrics:
+        logger.warning(
+            "PDK-authoritative stack has no bulk dielectric region; the "
+            "domain background will be air only. Pass dielectrics=[...] "
+            "to set_stack() to model the BEOL/cladding."
+        )
 
-    def set_geometry(self, component: Any) -> None:
-        """Set the gdsfactory component (delegates to the mesh pipeline)."""
-        self._mesh_source().set_geometry(component)
+    return canonical
 
-    def set_stack(self, *args: Any, **kwargs: Any) -> None:
-        """Configure the layer stack (same arguments as the palace backends)."""
-        self._mesh_source().set_stack(*args, **kwargs)
 
-    def set_airbox(self, **kwargs: Any) -> None:
-        """Configure the background region around the clipped domain."""
-        self._mesh_source().set_airbox(**kwargs)
+def _flat_copy(component: Component) -> Component:
+    """A copy of a component that shares no cells with it.
 
-    def set_output_dir(self, path: str | Path) -> None:
-        """Set the output directory for mesh files."""
-        self._mesh_source().set_output_dir(path)
+    ``Component.copy()`` duplicates the top cell only, so its instances still
+    point at the original child cells. Flattening the copy moves their polygons
+    into it, without merging them. The originals stay as they are.
+    """
+    copied = component.copy()
+    copied.kdb_cell.flatten(False)
+    return copied
 
-    def set_cross_section(
-        self,
-        plane: Any,
-        *,
-        window: tuple[float, float] | None = None,
-        window_z: tuple[float, float] | None = None,
-    ) -> None:
-        """Set the cross-section plane and the window clipping the mesh.
 
-        Args:
-            plane: Plane spec (``"x=<value>"`` / ``"y=<value>"``) or a
-                prebuilt ``CrossSectionPlaneConfig``.
-            window: In-plane ``(min, max)`` clip in um.
-            window_z: Vertical ``(min, max)`` clip in um.
-        """
-        self._mesh_source().set_cross_section(plane, window=window, window_z=window_z)
+def _apply_material_overrides(
+    stack: LayerStack, materials: Mapping[str, MaterialConfig]
+) -> None:
+    """Write the overrides into ``stack.materials``.
 
-    def add_contact(self, *, name: str, layer_a: str, layer_b: str) -> None:
-        """Declare a named contact at the interface between two layers."""
-        self._mesh_source().add_contact(name=name, layer_a=layer_a, layer_b=layer_b)
+    An override replaces the entry with its exact name. If the stack has none,
+    it replaces the only entry that differs from it in case, because layers
+    look their material up by the spelling of the stack.
+    """
+    stack_names = set(stack.materials)
+    for name, props in materials.items():
+        stack.materials[name] = props.to_dict()
+        if name in stack_names:
+            continue
+        same = [key for key in stack_names if key.lower() == name.lower()]
+        if len(same) == 1 and same[0] not in materials:
+            stack.materials[same[0]] = props.to_dict()
 
-    def add_interface(self, *, name: str, layer_a: str, layer_b: str) -> None:
-        """Declare a named interface between two semiconductor layers.
 
-        An interface is never a contact: it carries continuity across the
-        junction and no terminal voltage, and the mesh keeps the two
-        apart.
+def _resolve_layer_stack(
+    stack: LayerStack | None,
+    stack_kwargs: Mapping[str, Any],
+    materials: Mapping[str, MaterialConfig],
+    *,
+    component: Any = None,
+    airbox_config: Mapping[str, Any] | None = None,
+) -> LayerStack:
+    """Resolve the layer stack from PDK, YAML, or custom object.
 
-        Args:
-            name: Interface / physical-group name (e.g. ``"junction"``).
-            layer_a: First doped region layer name.
-            layer_b: Second doped region layer name.
-        """
-        self._mesh_source().add_interface(name=name, layer_a=layer_a, layer_b=layer_b)
+    A prebuilt stack (``stack_kwargs`` marked ``_prebuilt``) is returned
+    as is, with the material overrides written into it in place. Otherwise
+    the stack is built from ``stack_kwargs``, the overrides are applied and
+    dielectric air regions are dropped. ``stack_kwargs`` is never modified.
 
-    # -------------------------------------------------------------------------
-    # Delegated reads
-    # -------------------------------------------------------------------------
+    Args:
+        stack: Stack given via ``set_stack(layer_stack)``, or None.
+        stack_kwargs: Arguments recorded by ``set_stack``.
+        materials: Material overrides recorded by ``set_material``.
+        component: The gdsfactory component, read by a PDK-authoritative stack.
+        airbox_config: The ``set_airbox`` settings, read by a PDK-authoritative
+            stack.
 
-    @property
-    def contact_specs(self) -> list[Any]:
-        """Declared contacts — the ohmic terminals, and nothing else."""
-        source = self._mesh_source_or_none()
-        return list(source.contact_specs) if source is not None else []
+    Returns:
+        LayerStack object for mesh generation
+    """
+    # If a custom stack was given via set_stack(layer_stack), use it
+    if stack is not None and stack_kwargs.get("_prebuilt"):
+        _apply_material_overrides(stack, materials)
+        return stack
 
-    @property
-    def interface_specs(self) -> list[Any]:
-        """Declared semiconductor-semiconductor interfaces."""
-        source = self._mesh_source_or_none()
-        return list(source.interface_specs) if source is not None else []
+    if stack_kwargs.get("pdk_authoritative"):
+        return _resolve_pdk_authoritative_stack(
+            stack_kwargs, materials, component, airbox_config
+        )
 
-    @property
-    def output_dir(self) -> Path | None:
-        """Output directory (or None)."""
-        source = self._mesh_source_or_none()
-        return source.output_dir if source is not None else None
+    from gsim.common.stack import get_stack
 
-    @property
-    def has_mesh(self) -> bool:
-        """Whether ``mesh()`` has run and left a mesh to read."""
-        source = self._mesh_source_or_none()
-        return source is not None and bool(source.has_mesh)
+    # The authoritative-only options must not reach the inferred extractor.
+    kwargs = {
+        k: v
+        for k, v in stack_kwargs.items()
+        if k != "yaml_path" and k not in _PDK_AUTHORITATIVE_OPTIONS
+    }
+    built = get_stack(yaml_path=stack_kwargs.get("yaml_path"), **kwargs)
 
-    @property
-    def mesh_path(self) -> Path:
-        """Path of the generated mesh (um), once meshed.
+    _apply_material_overrides(built, materials)
 
-        Raises:
-            ValueError: When read before ``mesh()`` has run.
-        """
-        return Path(self._meshed_mesh_source().mesh_path)
+    # Keep stack free of synthetic air regions; Palace airboxes are
+    # generated explicitly from set_airbox().
+    built.dielectrics = [
+        d for d in built.dielectrics if str(d.get("material", "")).lower() != "air"
+    ]
 
-    @property
-    def mesh_groups(self) -> dict[str, Any]:
-        """Physical groups of the generated mesh, once meshed.
+    return built
 
-        Raises:
-            ValueError: When read before ``mesh()`` has run.
-        """
-        return dict(self._meshed_mesh_source().mesh_groups)
+
+def _all_ports(
+    port_lists: Mapping[str, Sequence[PortDeclaration]],
+) -> list[PortDeclaration]:
+    """Every port declaration of a sim's port lists, list after list."""
+    return [cfg for cfgs in port_lists.values() for cfg in cfgs]
+
+
+def _same_existing_folder(a: Path, b: Path) -> bool:
+    """Whether two existing paths are one folder, whatever the case rules."""
+    try:
+        return os.path.samefile(a, b)  # noqa: PTH121 - tests patch os.path.samefile
+    except OSError:
+        return False
+
+
+def _folder_relation(folder: Path, other: Path) -> str | None:
+    """How ``folder`` lies to ``other``: ``"is"``, ``"is inside"``, ``"contains"``.
+
+    Resolved paths are compared first. ``os.path.samefile`` then compares the
+    existing folders and their parents, in both directions, so ``./EIGEN`` is
+    ``./eigen`` on a case-insensitive file system. ``None`` if neither holds.
+    """
+    folder, other = folder.resolve(), other.resolve()
+    if folder == other:
+        return "is"
+    if folder.is_relative_to(other):
+        return "is inside"
+    if other.is_relative_to(folder):
+        return "contains"
+    if _same_existing_folder(folder, other):
+        return "is"
+    if any(_same_existing_folder(parent, other) for parent in folder.parents):
+        return "is inside"
+    if any(_same_existing_folder(parent, folder) for parent in other.parents):
+        return "contains"
+    return None
 
 
 class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
@@ -323,21 +424,28 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         geometry: Geometry | None
         stack: LayerStack | None
         materials: dict[str, MaterialConfig]
+        superconductors: dict[str, SuperconductorConfig]
         refinement: RefinementConfig
         mesh_config: MeshConfig
-        simulation_type: Literal["driven", "eigenmode", "electrostatic", "boundarymode"]
-        absorbing_boundary: bool
+        simulation_type: Literal[
+            "driven", "eigenmode", "electrostatic", "magnetostatic", "boundarymode"
+        ]
+        absorbing_boundary: bool | None
         absorbing_order: Literal[1, 2]
+        _pec_default_noted: bool
+        _superconductor_warned: set[str]
         _output_dir: Path | None
         _stack_kwargs: dict[str, Any]
         _airbox_config: dict[str, Any]
         _pec_blocks: list
         _symmetry_planes: list[SymmetryPlaneConfig]
-        _hints: dict[str, Any]
         _impedance_boundaries: list[ImpedanceBoundaryConfig]
         _configured_ports: bool
         _last_mesh_result: Any
+        _last_mesh_config: MeshConfig | None
         _last_ports: list
+        _mesh_fingerprint: dict[str, str] | None
+        _mesh_reused: bool
         # Declared by the sim classes that take 3D ports or terminals; a
         # boundary-mode sim has none, so these must not become fields.
         ports: list[PortConfig]
@@ -357,6 +465,31 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     ) -> list[Any] | None:
         """Terminals resolved to nets for the config; only net-mode sims have them."""
         return None
+
+    def _can_reuse_mesh(self) -> bool:
+        """Whether this sim can give its mesh to, or take one from, another sim."""
+        return False
+
+    def _current_mesh_fingerprint(self, stack: LayerStack) -> dict[str, str]:
+        """Fingerprint of the inputs that shape this sim's mesh, as they are now.
+
+        Args:
+            stack: The resolved layer stack.
+        """
+        from gsim.palace._mesh_fingerprint import mesh_inputs_fingerprint
+
+        return mesh_inputs_fingerprint(
+            component=self.geometry.component if self.geometry else None,
+            stack=stack,
+            airbox_config=self._airbox_config or {},
+            pec_blocks=self._pec_blocks,
+            symmetry_planes=self._symmetry_planes,
+            port_configs=_all_ports(self._port_lists()),
+        )
+
+    def _port_lists(self) -> dict[str, list[PortDeclaration]]:
+        """The declared ports by list: lumped, CPW, wave and two-terminal."""
+        return {kind: list(getattr(self, kind, None) or []) for kind in PORT_LISTS}
 
     # -------------------------------------------------------------------------
     # Output directory
@@ -471,9 +604,13 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         yaml_path: str | Path | None = None,
         air_above: float | None = None,
         air_below: float | None = None,
-        substrate_thickness: float = 2.0,
+        substrate_thickness: float | None = None,
         include_substrate: bool = False,
         add_oxide_dielectric: bool = True,
+        pdk_authoritative: bool = False,
+        dielectrics: list[dict[str, Any]] | None = None,
+        role_overrides: dict[str, str] | None = None,
+        use_pdk_overlay: bool = True,
         **kwargs,
     ) -> None:
         """Configure the layer stack.
@@ -497,13 +634,62 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             yaml_path: Path to custom YAML stack file.
             air_above: Deprecated and ignored. Use set_airbox().
             air_below: Deprecated and ignored. Use set_airbox().
-            substrate_thickness: Thickness below z=0 in um.
-            include_substrate: Include lossy silicon substrate.
-            add_oxide_dielectric: Add synthetic oxide background dielectric.
+            substrate_thickness: Depth below ``z=0`` in um (2.0 when omitted).
+                It only matters where something is built from it: the
+                synthetic oxide fill (``include_substrate=False`` with
+                ``add_oxide_dielectric=True``) or the silicon substrate
+                (``include_substrate=True``; a stack with shaped (photonic)
+                dielectrics keeps the PDK's own substrate depth if that is
+                deeper). With ``include_substrate=False`` and
+                ``add_oxide_dielectric=False`` nothing is built from it, it is
+                ignored, and a warning is logged if it was given.
+            include_substrate: Include lossy silicon substrate (default
+                ``False``). With ``False`` the PDK's substrate layer is left
+                out of the simulation, so changing its thickness in the PDK
+                stack changes neither the mesh nor the config. A warning is
+                logged when the PDK substrate and these settings disagree.
+            add_oxide_dielectric: Add the synthetic oxide background
+                dielectric (default ``True``). When the substrate is omitted
+                this is the region whose bottom is ``-substrate_thickness``.
+                With ``False`` the stack bottom comes from the PDK's own
+                dielectric regions, or from the lowest layer when there are
+                none, not from ``substrate_thickness``.
+            pdk_authoritative: Build directly from the PDK LayerStack without
+                synthetic oxide or substrate; unknown materials raise. Defaults
+                to ``False`` to preserve legacy behavior.
+            dielectrics: Explicit bulk regions with
+                ``name``/``material``/``zmin``/``zmax`` in authoritative mode.
+            role_overrides: Explicit ``{layer_key: role}`` declarations in
+                authoritative mode.
+            use_pdk_overlay: Apply the reviewed per-PDK overlay in authoritative
+                mode. Defaults to ``True``.
             **kwargs: Additional args passed to extract_layer_stack.
+
+        The bottom of the Palace domain is the lowest non-air dielectric
+        region of the resolved stack (the lowest layer when there is no such
+        region) minus ``set_airbox(z_below=...)``. What sets that region:
+
+        * ``include_substrate=True``: the silicon, whose bottom is
+          ``-substrate_thickness`` (or the PDK substrate bottom, if deeper, for
+          stacks with shaped dielectrics).
+        * ``include_substrate=False`` and ``add_oxide_dielectric=True`` (the
+          default): the oxide fill, whose bottom is ``-substrate_thickness``.
+        * ``include_substrate=False`` and ``add_oxide_dielectric=False``: not
+          ``substrate_thickness``; the PDK's dielectric layers and layer
+          extents. Move the bottom with ``z_below`` or the PDK layers.
+
+        With a custom ``LayerStack`` the bottom is whatever its dielectrics
+        say.
 
         Example:
             >>> sim.set_stack(substrate_thickness=2.0)
+            >>> sim.set_stack(
+            ...     pdk_authoritative=True,
+            ...     dielectrics=[
+            ...         {"name": "ild", "material": "sio2", "zmin": -2.0, "zmax": 14.03}
+            ...     ],
+            ...     role_overrides={"via1": "via"},
+            ... )  # PDK-authoritative stack with explicit background/roles
         """
         if stack is not None:
             # Directly use a pre-built LayerStack — skip lazy resolution
@@ -518,21 +704,77 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 "z_above=..., z_below=...)."
             )
 
+        if pdk_authoritative:
+            self._warn_on_ignored_legacy_stack_kwargs(
+                yaml_path=yaml_path,
+                substrate_thickness=substrate_thickness,
+                include_substrate=include_substrate,
+                add_oxide_dielectric=add_oxide_dielectric,
+                extra_kwargs=kwargs,
+            )
+        elif not use_pdk_overlay:
+            raise ValueError("use_pdk_overlay=False requires pdk_authoritative=True")
+
         self._stack_kwargs = {
             "yaml_path": yaml_path,
-            "substrate_thickness": substrate_thickness,
             "include_substrate": include_substrate,
             "add_oxide_dielectric": add_oxide_dielectric,
+            "pdk_authoritative": pdk_authoritative,
+            "dielectrics": dielectrics,
+            "role_overrides": role_overrides,
+            "use_pdk_overlay": use_pdk_overlay,
             **kwargs,
         }
+        # Left out when unset so the stack builder can tell the 2.0 um default
+        # from a value the user chose, and warn only about the former.
+        if substrate_thickness is not None:
+            self._stack_kwargs["substrate_thickness"] = substrate_thickness
         # Stack will be resolved lazily during mesh() or simulate()
         self.stack = None
+
+    def _warn_on_ignored_legacy_stack_kwargs(
+        self,
+        *,
+        yaml_path: str | Path | None,
+        substrate_thickness: float | None,
+        include_substrate: bool,
+        add_oxide_dielectric: bool,
+        extra_kwargs: dict[str, Any],
+    ) -> None:
+        """Raise/warn when legacy (inferred-stack) kwargs cannot apply.
+
+        With ``pdk_authoritative=True`` the PDK LayerStack is used verbatim, so
+        the legacy extractor tuning is meaningless.  Passing it silently would
+        be a trap (gsim#230 review), so reject the mutually-exclusive options
+        and warn about the rest.
+        """
+        if yaml_path is not None:
+            raise ValueError(
+                "set_stack(pdk_authoritative=True) resolves the active PDK "
+                "LayerStack directly and cannot be combined with yaml_path."
+            )
+
+        ignored: list[str] = []
+        if substrate_thickness is not None:
+            ignored.append(f"substrate_thickness={substrate_thickness!r}")
+        if include_substrate:
+            ignored.append("include_substrate=True")
+        if not add_oxide_dielectric:
+            ignored.append("add_oxide_dielectric=False")
+        ignored.extend(f"{key}={value!r}" for key, value in extra_kwargs.items())
+        if ignored:
+            raise ValueError(
+                "set_stack(pdk_authoritative=True) ignores legacy stack "
+                f"options ({', '.join(sorted(ignored))}); they only apply to "
+                "the inferred legacy extractor. Remove them or use explicit "
+                "dielectrics=[...]/role_overrides={...} instead."
+            )
 
     def set_airbox(
         self,
         *,
-        margin_x: float | None = None,
-        margin_y: float | None = None,
+        margin_x: float | tuple[float, float] | None = None,
+        margin_y: float | tuple[float, float] | None = None,
         z_above: float | None = None,
         z_below: float | None = None,
         material: str = "air",
@@ -556,26 +798,41 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         airbox region remains air.
 
         Args:
-            margin_x: Airbox x-margin around the design (um).
-                Defaults to ``0.0`` when omitted.
-            margin_y: Airbox y-margin around the design (um).
-                Defaults to ``0.0`` when omitted.
+            margin_x: Airbox x-margin around the design (um). A float pads
+                both sides equally; a ``(low, high)`` tuple pads the -x side
+                by ``low`` and the +x side by ``high``. Defaults to ``0.0``
+                when omitted.
+            margin_y: Airbox y-margin around the design (um), a float or a
+                ``(low, high)`` tuple for the -y and +y sides. Defaults to
+                ``0.0`` when omitted.
             z_above: Airbox extension above the stack top (um).
                 Defaults to ``0.0`` when omitted.
             z_below: Airbox extension below the stack bottom (um).
-                Defaults to ``0.0`` when omitted.
+                Defaults to ``0.0`` when omitted. The stack bottom is the
+                lowest dielectric region: the silicon substrate with
+                ``set_stack(include_substrate=True)``, otherwise the oxide
+                bottom at ``-substrate_thickness``. With
+                ``add_oxide_dielectric=False`` there is no such oxide, and the
+                bottom comes from the PDK's remaining dielectric regions or
+                layer extents (``substrate_thickness`` is ignored). A
+                substrate layer left out of the stack does not move it.
             material: Background material name for the padded region
                 (default ``"air"``).
+
+        Note:
+            With wave ports and the default PEC outer wall, a conductor that
+            touches a side wall without a port on it is shorted to the box.
+            The 2-D port eigenproblem then finds only an evanescent mode. Give
+            such a side a margin, and use ``0`` only on the sides the ports
+            face. A corner whose ports face -y and +x needs
+            ``margin_x=(50, 0), margin_y=(0, 50)``, which one margin per axis
+            cannot express.
         """
-        mx = 0.0 if margin_x is None else margin_x
-        my = 0.0 if margin_y is None else margin_y
+        mx = normalize_margin(0.0 if margin_x is None else margin_x, "margin_x")
+        my = normalize_margin(0.0 if margin_y is None else margin_y, "margin_y")
         za = 0.0 if z_above is None else z_above
         zb = 0.0 if z_below is None else z_below
 
-        if mx < 0:
-            raise ValueError("margin_x must be >= 0")
-        if my < 0:
-            raise ValueError("margin_y must be >= 0")
         if za < 0 or zb < 0:
             raise ValueError("z_above and z_below must be >= 0")
         if not material or not isinstance(material, str):
@@ -594,6 +851,47 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             "z_below": zb,
             "material": material,
         }
+
+    def _warn_if_substrate_omitted(self, stack: LayerStack) -> None:
+        """Warn when a substrate layer of the stack cannot move the domain bottom.
+
+        With ``include_substrate=False`` (the default) the PDK's substrate layer
+        is left out of the stack, so a different silicon thickness there gives
+        the same mesh and config. This matters once ``set_airbox(z_below=...)``
+        is used to place the bottom boundary: it is measured from the stack
+        bottom, not from the silicon. That is the oxide bottom
+        (``-substrate_thickness``), or, with ``add_oxide_dielectric=False``,
+        the lowest PDK dielectric region or layer extent.
+        """
+        omitted = getattr(stack, "omitted_substrate_layers", None)
+        z_below = (self._airbox_config or {}).get("z_below") or 0.0
+        if not omitted or z_below <= 0:
+            return
+        from gsim.palace.mesh.geometry import _resolve_stack_z_extent
+
+        z_bottom, _ = _resolve_stack_z_extent(stack, True)
+        if (stack.simulation or {}).get("add_oxide_dielectric", True):
+            move_hint = "substrate_thickness / z_below"
+        else:
+            move_hint = (
+                "z_below or the PDK dielectric layers (substrate_thickness "
+                "has no effect with add_oxide_dielectric=False)"
+            )
+        layers = ", ".join(
+            f"'{d['name']}' ({d['thickness']:g} um, z={d['zmin']:g} to {d['zmax']:g})"
+            for d in omitted
+        )
+        logger.warning(
+            "The stack's substrate layer %s is not part of the domain because "
+            "include_substrate=False, so its thickness does not move the domain "
+            "bottom. The bottom is z=%g um (stack bottom) minus "
+            "set_airbox(z_below=%g). Use set_stack(include_substrate=True) to "
+            "mesh the substrate, or set %s to move the bottom.",
+            layers,
+            z_bottom,
+            z_below,
+            move_hint,
+        )
 
     def _resolve_domain_margins(self, mesh_config) -> tuple[float, float]:
         """Lateral margins for the mesh domain, excluding the airbox expansion.
@@ -676,6 +974,75 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 inductance=inductance,
                 name=name,
             )
+        )
+
+    def set_superconductor(
+        self,
+        layer: str,
+        *,
+        london_depth: float,
+        thickness: float | None = None,
+    ) -> None:
+        """Make a conductor layer superconducting, by its London penetration depth.
+
+        ``write_config()`` then writes a lossless ``Boundaries.Impedance``
+        entry with the surface inductance ``Ls`` [H per square] on the layer's
+        surfaces, in place of the layer's ``Conductivity`` or ``PEC`` entry.
+        Nothing about Palace's reading of these entries was verified; the
+        model and its limits are in ``docs/palace_conductors.md``.
+
+        The value depends on how the layer is meshed, with the film thickness
+        ``t`` and the London depth ``lambda`` (``coth`` is the hyperbolic
+        cotangent, ``mu0`` the vacuum permeability):
+
+        - planar conductor (``planar_conductors=True``, or a layer thinner than
+          0.02 um): one sheet carrying the whole current,
+          ``Ls = mu0 (lambda / 2) coth(t / 2 lambda)``. Use it for
+          ``t <= lambda``.
+        - 3D conductor shell (the default): each face gets
+          ``Ls = mu0 lambda coth(t / 2 lambda)``. Use it for ``t >= 4 lambda``.
+        - boundary-mode (2D) conductor: each face as for the shell.
+
+        For a thin film the sheet tends to ``mu0 lambda^2 / t`` and each face to
+        twice that, so the two faces in parallel give the same film. Between
+        ``t = lambda``
+        and ``t = 4 lambda`` neither model is validated and errors may reach
+        about 20 %.
+
+        The conductors are the ones the stack names: a layer that is not a
+        conductor, or a zero-thickness layer with no ``thickness`` here, is
+        refused when the configuration is written. To make a layer normal
+        metal again, remove it with ``sim.superconductors.pop(layer)``.
+
+        Args:
+            layer: Name of a conductor layer of the stack.
+            london_depth: London penetration depth lambda [um], from a cited
+                source for the material, film and temperature. gsim has no
+                table of values. Values below 1e-4 um are refused: they are
+                meters.
+            thickness: Film thickness [um]. ``None`` (the default) takes the
+                layer's thickness in the stack.
+
+        Raises:
+            ValueError: For an electrostatic or magnetostatic simulation,
+                where Palace has no surface impedance, or for a London depth
+                or thickness that is not positive or is given in meters.
+
+        Example:
+            >>> sim.set_superconductor("metal1", london_depth=0.1)
+            >>> sim.set_superconductor("metal1", london_depth=0.2, thickness=0.1)
+        """
+        if self.simulation_type in ("electrostatic", "magnetostatic"):
+            raise ValueError(
+                "Superconducting layers do not apply to "
+                f"{self.simulation_type} simulations: Palace has no surface "
+                "impedance there. Use a driven, eigenmode or boundary-mode "
+                "simulation."
+            )
+        if not isinstance(layer, str) or not layer:
+            raise ValueError("layer must be the name of a stack layer")
+        self.superconductors[layer] = SuperconductorConfig(
+            london_depth=london_depth, thickness=thickness
         )
 
     def set_pn_junction(
@@ -844,7 +1211,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             verify_symmetry: Check that the layout is mirror-symmetric.
 
         Raises:
-            NotImplementedError: For electrostatic and boundarymode simulations.
+            NotImplementedError: For electrostatic, magnetostatic and
+                boundarymode simulations.
             ValueError: If a plane was already added.
 
         Example:
@@ -928,37 +1296,73 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         Returns:
             LayerStack object for mesh generation
         """
-        # If a custom stack was given via set_stack(layer_stack), use it
-        if self.stack is not None and self._stack_kwargs.get("_prebuilt"):
-            # Apply material overrides
-            for name, props in self.materials.items():
-                self.stack.materials[name] = props.to_dict()
-            return self.stack
+        if not self._stack_kwargs.get("pdk_authoritative"):
+            # The authoritative-only options do not apply here: say so once.
+            dielectrics = self._stack_kwargs.pop("dielectrics", None)
+            role_overrides = self._stack_kwargs.pop("role_overrides", None)
+            self._stack_kwargs.pop("pdk_authoritative", None)
+            self._stack_kwargs.pop("use_pdk_overlay", None)
+            if dielectrics or role_overrides:
+                logger.warning(
+                    "set_stack(dielectrics=/role_overrides=) only applies with "
+                    "pdk_authoritative=True; ignoring them."
+                )
 
-        from gsim.common.stack import get_stack
+        stack = _resolve_layer_stack(
+            self.stack,
+            self._stack_kwargs,
+            self.materials,
+            component=self.component,
+            airbox_config=self._airbox_config,
+        )
+        # A prebuilt stack comes back as the same object; store only a newly
+        # built one, so the prebuilt path triggers no assignment validation.
+        if stack is not self.stack:
+            self.stack = stack
+        return stack
 
-        yaml_path = self._stack_kwargs.pop("yaml_path", None)
-        legacy_stack = get_stack(yaml_path=yaml_path, **self._stack_kwargs)
+    def nets(self) -> Nets:
+        """Find the electrically connected conductor shapes of the geometry.
 
-        # Restore yaml_path for potential re-resolution
-        self._stack_kwargs["yaml_path"] = yaml_path
+        Metal that touches on one layer, and metal on different layers that a
+        via joins, is one net; disconnected electrodes stay separate even when
+        they share a layer. Electrical ports name the nets they sit on.
 
-        # Apply material overrides
-        for name, props in self.materials.items():
-            legacy_stack.materials[name] = props.to_dict()
+        Terminals select nets by these names: ``add_terminal(name, net=...)``
+        takes the name above or the name of one of its ports. A terminal given
+        only ``layer=`` still takes every shape on its layer when no terminal
+        uses nets, so two disconnected electrodes on one layer are then a single
+        terminal. This shows how many electrodes each layer holds.
 
-        # Keep stack free of synthetic air regions; Palace airboxes are
-        # generated explicitly from set_airbox().
-        legacy_stack.dielectrics = [
-            d
-            for d in legacy_stack.dielectrics
-            if str(d.get("material", "")).lower() != "air"
+        Returns:
+            The nets, in the order their first shape appears in the layout.
+
+        Raises:
+            ValueError: If no geometry has been set.
+
+        Example:
+            >>> print(sim.nets())
+        """
+        from gsim.palace.mesh.geometry import extract_geometry
+
+        component = self.component
+        if component is None:
+            msg = "No component set. Call set_geometry(component) first."
+            raise ValueError(msg)
+        stack = self._resolve_stack()
+        return self._electrical_nets(extract_geometry(component, stack), stack)
+
+    def _electrical_nets(self, geometry: GeometryData, stack: LayerStack) -> Nets:
+        """The nets of extracted geometry, named by the electrical ports."""
+        from gsim.palace.mesh.nets import extract_nets
+
+        component = self.component
+        ports = [
+            port
+            for port in (component.ports if component is not None else [])
+            if port.port_type == "electrical"
         ]
-
-        # Store the LayerStack
-        self.stack = legacy_stack
-
-        return legacy_stack
+        return extract_nets(geometry, stack, ports)
 
     def _build_mesh_config(
         self,
@@ -985,6 +1389,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         refinement_boxes: (
             list[tuple[float, float, float, float, float]] | None
         ) = None,
+        mesh_grading: MeshGrading | None = None,
         algorithm_3d: Literal["delaunay", "hxt"] | None = None,
         threads: int | None = None,
         surface_threads: int | None = None,
@@ -1087,6 +1492,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         mesh_config.high_order_order = existing_config.high_order_order
         mesh_config.high_order_optimize = existing_config.high_order_optimize
         mesh_config.refinement_boxes = list(existing_config.refinement_boxes)
+        mesh_config.mesh_grading = existing_config.mesh_grading
         mesh_config.algorithm_3d = existing_config.algorithm_3d
         mesh_config.threads = existing_config.threads
         mesh_config.surface_threads = existing_config.surface_threads
@@ -1134,6 +1540,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             mesh_config.high_order_optimize = high_order_optimize
         if refinement_boxes is not None:
             mesh_config.refinement_boxes = refinement_boxes
+        if mesh_grading is not None:
+            mesh_config.mesh_grading = mesh_grading
         if algorithm_3d is not None:
             mesh_config.algorithm_3d = algorithm_3d
         if threads is not None:
@@ -1191,10 +1599,15 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             self._resolve_stack()
 
         if self.stack is not None:
-            print_stack_table(self.stack)
+            # print_stack_table returns the table; it does not print it.
+            print(print_stack_table(self.stack))  # noqa: T201
 
-    def plot_stack(self) -> None:
+    def plot_stack(self) -> go.Figure | None:
         """Plot the layer stack visualization.
+
+        Returns:
+            The plotly figure, so it displays when it is the value of a
+            notebook cell. ``None`` when there is no stack.
 
         Example:
             >>> sim.plot_stack()
@@ -1205,7 +1618,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             self._resolve_stack()
 
         if self.stack is not None:
-            plot_stack(self.stack)
+            return plot_stack(self.stack)
+        return None
 
     # -------------------------------------------------------------------------
     # Visualization
@@ -1363,6 +1777,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 for wp in wave_ports
                 if not wp.layer
             )
+            errors.extend(self._multimode_wave_port_errors(wave_ports))
+            errors.extend(self._wave_port_face_errors(wave_ports))
 
         eigenmode = self._get_problem_settings("eigenmode")
         if eigenmode is not None and eigenmode.target is None:
@@ -1439,6 +1855,149 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     # -------------------------------------------------------------------------
     # Internal helpers
     # -------------------------------------------------------------------------
+
+    def _multimode_wave_port_errors(self, wave_ports: list[Any]) -> list[str]:
+        """Errors that only multimode wave ports can have.
+
+        Two ports on one face would be two surfaces in one place, and Palace
+        refuses two active ports on one attribute; a multimode port puts all
+        its modes on one surface instead, so the second port is refused here.
+        """
+        from gsim.palace.ports.modes import same_face_pairs
+
+        if not any(wp.modes for wp in wave_ports):
+            return []
+        errors: list[str] = []
+        if self.simulation_type != "driven":
+            errors.append(
+                "Multimode wave ports are only supported for driven simulations, "
+                f"not {self.simulation_type!r}."
+            )
+        component = self.geometry.component if self.geometry else None
+        if component is None:
+            return errors
+        by_name = {port.name: port for port in component.ports}
+        faces = [
+            (
+                wp.name,
+                (float(by_name[wp.name].center[0]), float(by_name[wp.name].center[1])),
+                float(by_name[wp.name].orientation or 0.0),
+            )
+            for wp in wave_ports
+            if wp.name in by_name
+        ]
+        pairs = same_face_pairs(faces)
+        if pairs:
+            pairs = self._pairs_on_one_surface(pairs, wave_ports)
+        errors.extend(
+            f"Wave ports {first!r} and {second!r} are on the same face; give a "
+            "face one wave port and list its modes with modes=..."
+            for first, second in pairs
+        )
+        return errors
+
+    def _pairs_on_one_surface(
+        self, pairs: list[tuple[str, str]], wave_ports: list[Any]
+    ) -> list[tuple[str, str]]:
+        """Keep the pairs at one centre and orientation that share a surface.
+
+        Ports there on layers that do not overlap in z get separate faces. When
+        the stack does not resolve, the centre and orientation decide and the
+        mesher reports the stack.
+        """
+        from gsim.palace.mesh.geometry import same_surface_pairs
+
+        stack = self._resolve_stack_quietly()
+        if stack is None:
+            return pairs
+        shared = {
+            frozenset(pair)
+            for pair in same_surface_pairs(self._wave_palace_ports(wave_ports), stack)
+        }
+        return [pair for pair in pairs if frozenset(pair) in shared]
+
+    def _wave_palace_ports(self, wave_ports: list[Any]) -> list[Any]:
+        """The wave ports as the mesher sees them, for those on the component."""
+        from gsim.palace.ports.config import PalacePort, PortType
+
+        component = self.geometry.component if self.geometry else None
+        if component is None:
+            return []
+        by_name = {port.name: port for port in component.ports}
+        return [
+            PalacePort(
+                name=wp.name,
+                port_type=PortType.WAVEPORT,
+                center=(
+                    float(by_name[wp.name].center[0]),
+                    float(by_name[wp.name].center[1]),
+                ),
+                width=float(by_name[wp.name].width),
+                orientation=float(by_name[wp.name].orientation or 0.0),
+                layer=wp.layer or None,
+                z_margin=wp.z_margin,
+                lateral_margin=wp.lateral_margin,
+                max_size=wp.max_size,
+            )
+            for wp in wave_ports
+            if wp.name in by_name
+        ]
+
+    def _resolve_stack_quietly(self) -> Any:
+        """The resolved stack, or None when it does not resolve.
+
+        Resolving the stack must not leave a stack behind: set_stack() may
+        still follow, and mesh() resolves it again.
+        """
+        previous = self.stack
+        try:
+            return self._resolve_stack()
+        except Exception:
+            return None
+        finally:
+            self.stack = previous
+
+    def _wave_port_face_errors(self, wave_ports: list[Any]) -> list[str]:
+        """Errors for wave ports whose generated faces overlap.
+
+        The mesher builds one rectangle per wave port: a ``max_size`` port
+        spans the whole side of the domain whatever its centre, margins widen
+        a face. Where two rectangles overlap the boolean pass merges them, one
+        port keeps no surface and ``write_config()`` emits no ``WavePort``
+        entry for it. The rectangles are built here with the mesher's own
+        function. The domain margins are only known at ``mesh()``, so the
+        domain is left unbounded, which does not change which faces overlap.
+        The mesher repeats the check with the real domain.
+        """
+        component = self.geometry.component if self.geometry else None
+        if component is None or len(wave_ports) < 2:
+            return []
+        from gsim.palace.mesh.geometry import (
+            UNBOUNDED_DOMAIN,
+            overlapping_wave_ports,
+            same_surface_pairs,
+            wave_port_overlap_message,
+        )
+
+        ports = [p for p in self._wave_palace_ports(wave_ports) if p.layer]
+        if len(ports) < 2:
+            return []
+        stack = self._resolve_stack_quietly()
+        if stack is None:
+            return []  # the mesher reports a stack that does not resolve
+        # A pair on the same face is already reported by the multimode check
+        reported = (
+            {frozenset(pair) for pair in same_surface_pairs(ports, stack)}
+            if any(wp.modes for wp in wave_ports)
+            else set()
+        )
+        return [
+            wave_port_overlap_message(first, second)
+            for first, second in overlapping_wave_ports(
+                ports, stack, domain_bounds=UNBOUNDED_DOMAIN
+            )
+            if frozenset((first, second)) not in reported
+        ]
 
     def _find_gf_port(self, port_name: str):
         """Find a gdsfactory port by name."""
@@ -1578,6 +2137,13 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                     eigensolver_ksp_tol=port_config.eigensolver_ksp_tol,
                     eigensolver_max_size=port_config.eigensolver_max_size,
                     eigensolver_verbose=port_config.eigensolver_verbose,
+                    eigensolver_max_its=port_config.eigensolver_max_its,
+                    eigensolver_complex_coarse_solve=(
+                        port_config.eigensolver_complex_coarse_solve
+                    ),
+                    modes=port_config.modes,
+                    excite_modes=port_config.excite_modes,
+                    pilot_paths=port_config.pilot_paths,
                 )
 
         # Configure two-terminal ports
@@ -1620,6 +2186,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         # Resolve stack
         stack = self._resolve_stack()
+        self._warn_if_substrate_omitted(stack)
         airbox_cfg = self._airbox_config or {}
         domain_margin_x, domain_margin_y = self._resolve_domain_margins(mesh_config)
 
@@ -1655,7 +2222,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             write_config=write_config,
             planar_conductors=mesh_config.planar_conductors,
             pec_blocks=self._pec_blocks or None,
-            absorbing_boundary=self.absorbing_boundary,
+            absorbing_boundary=self._outer_wall(ports)[0],
             absorbing_order=self.absorbing_order,
             periodic_axis=periodic_axis,
             symmetry_plane=self._symmetry_planes[0] if self._symmetry_planes else None,
@@ -1670,6 +2237,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             high_order_order=mesh_config.high_order_order,
             high_order_optimize=mesh_config.high_order_optimize,
             refinement_boxes=mesh_config.refinement_boxes,
+            mesh_grading=mesh_config.mesh_grading,
             algorithm_3d=mesh_config.algorithm_3d,
             threads=mesh_config.threads,
             surface_threads=mesh_config.surface_threads,
@@ -1680,6 +2248,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         # Store mesh_result for deferred config generation
         self._last_mesh_result = mesh_result
+        self._last_mesh_config = mesh_config.model_copy(deep=True)
         self._last_ports = ports
 
         return SimulationResult(
@@ -1749,9 +2318,12 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 print(line)  # noqa: T201
 
         if elements and not tets:
+            # A 2D mesh holds its unknowns on the triangles, not on the line
+            # and point elements of its boundaries.
+            cells = _cell_count(stats)
             p = 2
-            nd_dofs_est = elements * p * (p + 1)
-            h1_dofs_est = elements * (p + 1) * (p + 2) // 2
+            nd_dofs_est = cells * p * (p + 1)
+            h1_dofs_est = cells * (p + 1) * (p + 2) // 2
             print(f"  Est. ND-space DOFs (order {p}):  ~{nd_dofs_est:,}")  # noqa: T201
             print(f"  Est. H1-space DOFs (order {p}):  ~{h1_dofs_est:,}")  # noqa: T201
             print(f"  Est. total DOFs:                  ~{nd_dofs_est + h1_dofs_est:,}")  # noqa: T201
@@ -1759,13 +2331,31 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         for line in mesh_identity_lines(stats):
             print(f"  {line}")  # noqa: T201
 
-    def _get_ports_for_preview(self, stack: LayerStack) -> list:
-        """Get ports for preview."""
+    def _palace_ports(self, stack: LayerStack) -> list[PalacePort]:
+        """The ports the mesher cuts into the model, in Palace index order.
+
+        By default these are the declared ports, written onto the gdsfactory
+        ports of the component and read back from them; a boundary-mode sim
+        has none. A sim whose excitations are not gdsfactory ports overrides
+        this.
+
+        Args:
+            stack: The resolved layer stack.
+
+        Returns:
+            The ports to mesh, in Palace index order.
+        """
         from gsim.palace.ports import extract_ports
 
+        if self.simulation_type == "boundarymode":
+            return []
         component = self.geometry.component if self.geometry else None
         self._configure_ports_on_component(stack)
         return extract_ports(component, stack)
+
+    def _get_ports_for_preview(self, stack: LayerStack) -> list:
+        """Get ports for preview."""
+        return self._palace_ports(stack)
 
     # -------------------------------------------------------------------------
     # Preview
@@ -1887,6 +2477,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         # Resolve stack
         stack = self._resolve_stack()
+        self._warn_if_substrate_omitted(stack)
 
         # Get ports
         ports = self._get_ports_for_preview(stack)
@@ -1920,7 +2511,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 boundary_mode_config=self._get_problem_settings("boundary_mode"),
                 planar_conductors=mesh_config.planar_conductors,
                 pec_blocks=self._pec_blocks or None,
-                absorbing_boundary=self.absorbing_boundary,
+                absorbing_boundary=self._outer_wall(ports)[0],
                 absorbing_order=self.absorbing_order,
                 symmetry_plane=(
                     self._symmetry_planes[0] if self._symmetry_planes else None
@@ -1936,6 +2527,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 high_order_order=mesh_config.high_order_order,
                 high_order_optimize=mesh_config.high_order_optimize,
                 refinement_boxes=mesh_config.refinement_boxes,
+                mesh_grading=mesh_config.mesh_grading,
                 algorithm_3d=mesh_config.algorithm_3d,
                 threads=mesh_config.threads,
                 surface_threads=mesh_config.surface_threads,
@@ -1981,6 +2573,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         refinement_boxes: (
             list[tuple[float, float, float, float, float]] | None
         ) = None,
+        mesh_grading: MeshGrading | None = None,
         algorithm_3d: Literal["delaunay", "hxt"] | None = None,
         threads: int | None = None,
         surface_threads: int | None = None,
@@ -2047,6 +2640,11 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 to an element size, each ``(h_min, h_max, z_min, z_max, size)``
                 in um. Refinement lines size the elements on them only; a box
                 holds the size over an area.
+            mesh_grading: Native-2D cross-section meshes only: a
+                :class:`~gsim.palace.models.MeshGrading` whose element size
+                grows from chosen features at a set rate per um, in place of
+                the fixed growth from every internal curve. Defaults to the
+                value in ``sim.mesh_config`` (``None``, the fixed growth).
             algorithm_3d: Gmsh 3D meshing algorithm, "delaunay" or "hxt".
             threads: Threads for 3D meshing (see ``MeshConfig``).
             surface_threads: Threads for 1D and 2D meshing. Above 1 the mesh
@@ -2065,13 +2663,10 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             >>> print(f"Mesh saved to: {result.mesh_path}")
         """
         from gsim.palace.mesh.config_generator import check_model_name
-        from gsim.palace.ports import extract_ports
 
         if self._output_dir is None:
             raise ValueError("Output directory not set. Call set_output_dir() first.")
         check_model_name(model_name)
-
-        component = self.geometry.component if self.geometry else None
 
         self._apply_airbox_overrides(
             margin_x=margin_x,
@@ -2103,6 +2698,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             high_order_order=high_order_order,
             high_order_optimize=high_order_optimize,
             refinement_boxes=refinement_boxes,
+            mesh_grading=mesh_grading,
             algorithm_3d=algorithm_3d,
             threads=threads,
             surface_threads=surface_threads,
@@ -2120,15 +2716,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         output_dir = self._output_dir
 
-        # Resolve stack and configure ports
+        # Resolve stack and the ports to mesh
         stack = self._resolve_stack()
-        if self.simulation_type == "boundarymode":
-            palace_ports = []
-        else:
-            self._configure_ports_on_component(stack)
-
-            # Extract ports
-            palace_ports = extract_ports(component, stack)
+        palace_ports = self._palace_ports(stack)
 
         # Generate mesh (config is written separately by simulate() or write_config())
         result = self._generate_mesh_internal(
@@ -2144,6 +2734,12 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             gmsh_verbosity=verbosity,
         )
 
+        # Record what the mesh was made from, after port configuration may
+        # have moved component ports, so a sim that reuses it can be checked.
+        if self._can_reuse_mesh():
+            self._mesh_fingerprint = self._current_mesh_fingerprint(stack)
+            self._mesh_reused = False
+
         # Without an airbox the absorbing boundary is applied straight to the
         # outer dielectric surface, often microns from the metal, where it acts
         # as a lossy sheet and fakes large insertion loss and reflection. Warn
@@ -2152,9 +2748,10 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         groups = getattr(self._last_mesh_result, "groups", None) or {}
         volumes = groups.get("volumes", {})
-        if groups.get("boundary_surfaces", {}).get("absorbing") and not any(
-            is_air_like_material(stack, name) for name in volumes
-        ):
+        if (
+            self._outer_wall(self._last_ports)[0]
+            and groups.get("boundary_surfaces", {}).get("absorbing")
+        ) and not any(is_air_like_material(stack, name) for name in volumes):
             logger.warning(
                 "Absorbing boundary is applied to solid dielectric surfaces "
                 "(%s) because the model has no air region, which produces "
@@ -2185,6 +2782,501 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         return result
 
+    def reuse_mesh(self, source: PalaceSimMixin) -> SimulationResult:
+        """Take the mesh of another meshed simulation instead of meshing.
+
+        Driven and eigenmode simulations can share a mesh, in either
+        direction, so an eigenmode solve and driven sweeps with different
+        excitations run on one discretization. The call takes a snapshot of
+        the source: it copies the source's ``.msh`` into this simulation's
+        output directory, under the source's model name, and writes a new
+        ``metadata.json`` there. It never meshes, never writes to the source,
+        and keeps no link to it. To pick up a newer mesh of the source, call
+        ``reuse_mesh`` again. A later ``mesh()`` or ``reuse_mesh`` on this
+        simulation replaces the mesh.
+
+        Copied from the source, as independent copies that replace what this
+        simulation had: the geometry, the stack and its settings, the
+        material overrides, the superconducting layers (``set_superconductor``;
+        they are a property of the layers, like the material overrides, and
+        not an input of the mesh, so changing one never invalidates the mesh;
+        a warning is logged when this replaces a different setting of this
+        simulation), the airbox, the PEC blocks, the symmetry plane,
+        the mesh settings the source's mesh was made with (as
+        ``mesh_config``, after presets and auto-sizing) and the port
+        declarations. The geometry copy is flat:
+        it has the source's polygons and ports but no instances, so it shares
+        no cells with the source. Kept per simulation: the
+        simulation type, the solver and problem settings, the absorbing
+        boundary, refinement, impedance boundaries and the output directory.
+
+        Ports are matched by name. A port this simulation declared with the
+        source's kind and geometry keeps its own Port settings: excitation,
+        impedance, R/L/C and wave-port mode options. That is how a driven
+        simulation chooses its excited ports: declare them with
+        ``excited=True``, before or after this call, or set ``excited`` on
+        the copied port config. Every other source port is copied with the
+        source's settings except ``excited``, which is cleared, so this
+        simulation excites only the ports it chooses. A declared port of
+        another kind or geometry, or one the source does not declare, is
+        refused.
+
+        On a simulation that already holds a reused mesh, its ports came from
+        a source, so the call takes the Port geometry and kind back from the
+        source for every port instead: a port the source declares keeps this
+        simulation's Port settings, a port the source lacks is dropped.
+
+        Give each simulation its own output directory. The mesh fixes the
+        layout and component ports, the stack layers and dielectric regions,
+        which materials are air-like, the airbox, the PEC blocks, the
+        symmetry plane and the port geometry. Each ``write_config()`` checks
+        them first and raises ``ValueError`` naming what changed; call
+        ``mesh()`` on this simulation to mesh its current state, or
+        ``reuse_mesh(source)`` again to take the source's inputs back,
+        Port geometry included.
+        ``write_config()`` then re-applies the Port settings and validates
+        the configuration; a driven simulation needs at least one port with
+        ``excited=True``. Mesh sizes, Port settings,
+        solver settings and material values such as permittivity, loss
+        tangent and conductor conductivity can change freely; check that the
+        mesh still resolves the new values.
+
+        Args:
+            source: A meshed ``DrivenSim`` or ``EigenmodeSim``.
+
+        Returns:
+            SimulationResult of this simulation's mesh: its mesh path and
+            output directory, no config path, and copies of the source's port
+            info, mesh statistics and metadata.
+
+        Raises:
+            TypeError: If ``source`` is not a simulation, for example a mesh
+                file or a ``MeshResult``: a mesh file alone has no
+                physical-group or port mappings.
+            ValueError: If this simulation or the source is not a driven or
+                eigenmode simulation; if the source has no mesh, is this
+                simulation, or changed after its mesh was made; if no output
+                directory is set, or it is, contains or lies inside one of
+                the source's; if this simulation does not hold a reused mesh
+                and a declared port does not match the mesh; or if this is a
+                driven simulation and the mesh has no port surfaces.
+            FileNotFoundError: If the source's mesh file is missing.
+
+        Example:
+            ``eigen`` is an ``EigenmodeSim`` with lumped ports ``o1`` and
+            ``o2``, each declared with ``layer="topmetal2", length=5.0``. A
+            driven sweep excites ``o1`` on its mesh, with a reflecting outer
+            wall; ``o2`` is copied from ``eigen``, not excited.
+
+            >>> eigen.set_output_dir("./eigen")
+            >>> eigen.mesh(preset="default")
+            >>> driven = DrivenSim(absorbing_boundary=False)
+            >>> driven.set_output_dir("./driven")
+            >>> driven.add_port("o1", layer="topmetal2", length=5.0, excited=True)
+            >>> result = driven.reuse_mesh(eigen)
+            >>> driven.set_driven(fmin=7e9, fmax=10e9)
+            >>> driven.write_config()
+        """
+        import copy
+        import shutil
+
+        from gsim.palace._mesh_fingerprint import (
+            describe_changes,
+            mesh_inputs_fingerprint,
+        )
+        from gsim.palace._mesh_reuse import (
+            merge_port_declarations,
+            sync_port_settings,
+        )
+        from gsim.palace.mesh.generator import MeshResult
+        from gsim.palace.mesh.metadata import (
+            METADATA_FILENAME,
+            update_field_dofs,
+            write_metadata,
+        )
+
+        # 1. Every check, before anything changes
+        name = type(self).__name__
+        if not self._can_reuse_mesh():
+            raise ValueError(
+                f"This {name} cannot reuse a mesh; only driven and eigenmode "
+                f"simulations share meshes. Call mesh() on it instead."
+            )
+        if not isinstance(source, PalaceSimMixin):
+            raise TypeError(
+                "reuse_mesh() takes a meshed DrivenSim or EigenmodeSim, not a "
+                f"{type(source).__name__}: a mesh file alone has no "
+                "physical-group or port mappings."
+            )
+        source_name = type(source).__name__
+        if not source._can_reuse_mesh():
+            raise ValueError(
+                f"The mesh of the source {source_name} cannot be reused; only "
+                "driven and eigenmode simulations share meshes. Call mesh() on "
+                f"this {name} instead."
+            )
+        if not source.has_mesh:
+            raise ValueError(
+                f"The source {source_name} has no mesh. Call mesh() on it first."
+            )
+        if source is self:
+            raise ValueError(
+                f"This {name} cannot reuse its own mesh. Pass another meshed "
+                "simulation."
+            )
+        if self._output_dir is None:
+            raise ValueError("Output directory not set. Call set_output_dir() first.")
+
+        source_result = source._last_mesh_result
+        output_dir = Path(self._output_dir)
+        for folder in (source._output_dir, source_result.output_dir):
+            if folder is None:
+                continue
+            relation = _folder_relation(output_dir, Path(folder))
+            if relation is None:
+                continue
+            raise ValueError(
+                f"The output directory {output_dir} of this {name} {relation} "
+                f"the output directory {folder} of the source {source_name}. "
+                "Call set_output_dir() with a separate folder; reuse_mesh "
+                "copies the mesh into it."
+            )
+
+        source_mesh = Path(source_result.mesh_path)
+        if not source_mesh.is_file():
+            raise FileNotFoundError(
+                f"The mesh file {source_mesh} of the source {source_name} does "
+                "not exist. Call mesh() on the source again."
+            )
+
+        groups = source_result.groups or {}
+        if self.simulation_type == "driven" and not groups.get("port_surfaces"):
+            raise ValueError(
+                f"The mesh of the source {source_name} has no port surfaces, so "
+                f"this {name} would have no port to excite. Declare ports on the "
+                f"source and call mesh() on it again, or call mesh() on this "
+                f"{name}."
+            )
+
+        ports = merge_port_declarations(
+            source._port_lists(),
+            self._port_lists(),
+            source_name=source_name,
+            receiver_name=name,
+            take_geometry_back=self._mesh_reused,
+        )
+        port_configs = _all_ports(ports)
+
+        # 2. Independent copies of every mesh input, in locals
+        component = source.component
+        geometry = (
+            None if component is None else Geometry(component=_flat_copy(component))
+        )
+        stack = None if source.stack is None else source.stack.model_copy(deep=True)
+        stack_kwargs = copy.deepcopy(source._stack_kwargs)
+        materials = {k: v.model_copy(deep=True) for k, v in source.materials.items()}
+        superconductors = {
+            k: v.model_copy(deep=True) for k, v in source.superconductors.items()
+        }
+        airbox_config = copy.deepcopy(source._airbox_config)
+        # The settings the source's mesh was made with, so ``mesh_config``
+        # shows the receiver the sizes of the mesh it holds
+        mesh_config = (source._last_mesh_config or source.mesh_config).model_copy(
+            deep=True
+        )
+        pec_blocks = [block.model_copy(deep=True) for block in source._pec_blocks]
+        symmetry_planes = [p.model_copy(deep=True) for p in source._symmetry_planes]
+
+        last_ports = copy.deepcopy(source._last_ports)
+        port_info = copy.deepcopy(source_result.port_info)
+        sync_port_settings(
+            last_ports,
+            port_info,
+            port_configs,
+            simulation_type=self.simulation_type,
+        )
+        mesh_stats = copy.deepcopy(source_result.mesh_stats)
+        update_field_dofs(
+            mesh_stats,
+            field_order=self.solver.order if self.solver else 2,
+            problem_type=self.simulation_type,
+        )
+
+        # 3. The copies must still be what the source's mesh was made from
+        recorded = source._mesh_fingerprint
+        if recorded is None:
+            raise ValueError(
+                f"The source {source_name} has no record of the inputs its mesh "
+                "was made from. Call mesh() on it first."
+            )
+        component_copy = None if geometry is None else geometry.component
+        current = mesh_inputs_fingerprint(
+            component=component_copy,
+            stack=_resolve_layer_stack(
+                stack,
+                stack_kwargs,
+                materials,
+                component=component_copy,
+                airbox_config=airbox_config,
+            ),
+            airbox_config=airbox_config or {},
+            pec_blocks=pec_blocks,
+            symmetry_planes=symmetry_planes,
+            port_configs=port_configs,
+        )
+        if changes := describe_changes(recorded, current):
+            raise ValueError(
+                f"The source {source_name} changed after its mesh was made "
+                f"({', '.join(changes)}), so its mesh no longer matches it. "
+                "Call mesh() on the source again, or undo the change, before "
+                "reuse_mesh()."
+            )
+
+        # 4. Files: staged in this folder, then moved into place
+        mesh_path = output_dir / f"{source_result.model_name}.msh"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".reuse_mesh-", dir=output_dir))
+        try:
+            shutil.copy2(source_mesh, staging / mesh_path.name)
+            metadata = write_metadata(mesh_stats, staging, None)
+            # The mesh goes last, and a failure puts the metadata back, so the
+            # folder keeps the pair of files the receiver's state describes
+            metadata_path = output_dir / METADATA_FILENAME
+            previous_metadata = staging / f"previous-{METADATA_FILENAME}"
+            had_metadata = metadata_path.is_file()
+            if had_metadata:
+                shutil.copy2(metadata_path, previous_metadata)
+            (staging / METADATA_FILENAME).replace(metadata_path)
+            try:
+                (staging / mesh_path.name).replace(mesh_path)
+            except OSError:
+                if had_metadata:
+                    previous_metadata.replace(metadata_path)
+                else:
+                    metadata_path.unlink()
+                raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+        mesh_result = MeshResult(
+            mesh_path=mesh_path,
+            config_path=None,
+            port_info=port_info,
+            mesh_stats=mesh_stats,
+            metadata=metadata,
+            groups=copy.deepcopy(source_result.groups),
+            output_dir=output_dir,
+            model_name=source_result.model_name,
+            fmax=source_result.fmax,
+            periodic_axis=source_result.periodic_axis,
+            periodic_translation=source_result.periodic_translation,
+            symmetry_plane=copy.deepcopy(source_result.symmetry_plane),
+        )
+
+        # 5. One assignment block; every value is a validated model already
+        if self.superconductors and self.superconductors != superconductors:
+            logger.warning(
+                "reuse_mesh: the superconducting layers %s of this %s are "
+                "replaced by those of the source %s (%s).",
+                sorted(self.superconductors),
+                name,
+                source_name,
+                sorted(superconductors) or "none",
+            )
+        self.geometry = geometry
+        self.stack = stack
+        self.materials = materials
+        self.superconductors = superconductors
+        self.mesh_config = mesh_config
+        self._last_mesh_config = mesh_config.model_copy(deep=True)
+        for kind, cfgs in ports.items():
+            setattr(self, kind, cfgs)
+        self._stack_kwargs = stack_kwargs
+        self._airbox_config = airbox_config
+        self._pec_blocks = pec_blocks
+        self._symmetry_planes = symmetry_planes
+        self._configured_ports = True
+        self._last_ports = last_ports
+        self._last_mesh_result = mesh_result
+        self._mesh_fingerprint = dict(recorded)
+        self._mesh_reused = True
+
+        logger.info(
+            "Reusing mesh of %s (%s): %s nodes \u00b7 %s tets",
+            source_name,
+            source_result.mesh_path,
+            f"{mesh_stats.get('nodes', 0):,}",
+            f"{mesh_stats.get('tetrahedra', 0):,}",
+        )
+
+        return SimulationResult(
+            mesh_path=mesh_path,
+            output_dir=output_dir,
+            config_path=None,
+            port_info=port_info,
+            mesh_stats=mesh_stats,
+            metadata=metadata,
+        )
+
+    def _check_reused_mesh(self, stack: LayerStack) -> None:
+        """Check that a reused mesh still holds this sim, and sync its ports.
+
+        Runs first in every ``write_config`` of a sim whose mesh came from
+        ``reuse_mesh``, in this order: the mesh inputs must equal the ones the
+        mesh was made from; the current Port settings are written into the
+        extracted ports; a periodic mesh must not leave its periodic faces
+        unconditioned beside an absorbing wall; the configuration must be
+        valid, as ``mesh()``
+        requires; and a driven sim must excite at least one port, each with
+        its surface in the mesh.
+
+        Args:
+            stack: The resolved layer stack.
+
+        Raises:
+            ValueError: If a mesh input changed after ``reuse_mesh``, a
+                periodic mesh is used with an absorbing wall and no Floquet
+                solve, the configuration is invalid, or a driven sim has no excited port
+                or excites a port without a surface in the mesh.
+        """
+        from gsim.palace._mesh_fingerprint import describe_changes
+        from gsim.palace._mesh_reuse import sync_port_settings
+
+        name = type(self).__name__
+        current = self._current_mesh_fingerprint(stack)
+        if changes := describe_changes(self._mesh_fingerprint or {}, current):
+            raise ValueError(
+                f"This {name} reuses a mesh, and its mesh inputs changed after "
+                f"reuse_mesh(): {', '.join(changes)}. A reused mesh cannot follow "
+                "geometry, stack, airbox, PEC, symmetry or Port geometry changes. "
+                "Undo the change, call mesh() to mesh this simulation from its "
+                "current state, or call reuse_mesh(source) again to take the "
+                "source's inputs back: every port gets the source's Port "
+                "geometry and keeps its Port settings, and ports the source "
+                "lacks are dropped. Port settings and solver settings can be "
+                "changed without a new mesh."
+            )
+
+        mesh_result = self._last_mesh_result
+        # set_periodic_mesh takes these faces out of the absorbing group, and
+        # only a Floquet eigenmode solve writes a Periodic block for them
+        eigenmode = self._get_problem_settings("eigenmode")
+        floquet = eigenmode is not None and eigenmode.floquet
+        # An unset absorbing_boundary is absorbing too, except with wave ports
+        absorbing = self._outer_wall()[0]
+        if mesh_result.periodic_axis and absorbing and not floquet:
+            raise ValueError(
+                f"This {name} reuses a mesh made with "
+                f"periodic_axis={mesh_result.periodic_axis!r}. Its periodic faces "
+                "are not in the absorbing boundary, so with an absorbing outer "
+                "wall and no Floquet solve they would reflect (PMC) instead of "
+                "absorbing. Use absorbing_boundary=False, a "
+                "Floquet eigenmode with set_eigenmode(floquet=True), or call "
+                "mesh() to mesh this simulation without a periodic axis."
+            )
+        sync_port_settings(
+            self._last_ports,
+            mesh_result.port_info,
+            _all_ports(self._port_lists()),
+            simulation_type=self.simulation_type,
+        )
+
+        validation = self.validate_config()
+        if not validation.valid:
+            raise ValueError("Invalid configuration:\n" + "\n".join(validation.errors))
+
+        if self.simulation_type != "driven":
+            return
+        surfaces = mesh_result.groups.get("port_surfaces") or {}
+        excited = [
+            (number, port.name)
+            for number, port in enumerate(self._last_ports, start=1)
+            if port.excited
+        ]
+        if not excited:
+            raise ValueError(
+                f"This {name} reuses a mesh but excites none of its ports; ports "
+                "copied from an eigenmode source are not excited. Declare the "
+                "port to excite on this simulation with excited=True and the "
+                "source's geometry (before or after reuse_mesh), or set "
+                "excited=True on its copied port config, for example "
+                "sim.ports[0].excited = True."
+            )
+        missing = [
+            (number, port) for number, port in excited if f"P{number}" not in surfaces
+        ]
+        if missing:
+            names = ", ".join(f"'{port}' (P{number})" for number, port in missing)
+            raise ValueError(
+                f"This {name} excites ports with no surface in the reused mesh: "
+                f"{names}. Set excited=False on them and excite a port of the "
+                "mesh, or call mesh() on this simulation."
+            )
+
+    def _outer_wall(self, ports: list | None = None) -> tuple[bool, bool, bool]:
+        """Resolve the outer wall as (absorbing, metallic, pec_by_default).
+
+        An unset ``absorbing_boundary`` (``None``) is absorbing, except with
+        wave ports, where the wall is PEC like the port eigenproblem's. Wave
+        ports come from ``add_wave_port`` or from the extracted ports (which
+        include ``configure_wave_port`` metadata); ``ports`` defaults to the
+        last extracted ones.
+        """
+        absorbing = self.absorbing_boundary
+        metallic = bool(getattr(self, "metallic_boundaries", False))
+        if absorbing is not None:
+            return absorbing, metallic, False
+        if metallic:
+            return False, True, False
+        extracted = self._last_ports if ports is None else ports
+        if getattr(self, "wave_ports", None) or any(
+            p.port_type == PortType.WAVEPORT for p in extracted
+        ):
+            return False, True, True
+        return True, False, False
+
+    def _config_options(self) -> dict[str, Any]:
+        """Keyword arguments only this problem type gives the config generator."""
+        return {}
+
+    def _warn_superconductors(self, stack: LayerStack) -> None:
+        """Log what a superconducting layer's model does not cover, once each.
+
+        ``write_config()`` runs more than once per simulation (validation
+        writes it again), so each message is remembered by a key that holds the
+        layer and its settings: a changed setting is logged again.
+
+        Args:
+            stack: The resolved layer stack.
+        """
+        if not self.superconductors or self._last_mesh_result is None:
+            return
+        from gsim.palace._superconductor import (
+            resolve_superconductors,
+            superconductor_messages,
+        )
+
+        uses = resolve_superconductors(
+            self.superconductors,
+            self._last_mesh_result.groups or {},
+            stack,
+            self.simulation_type,
+        )
+        driven = self._get_problem_settings("driven")
+        wave_ports = bool(getattr(self, "wave_ports", None)) or any(
+            p.port_type == PortType.WAVEPORT for p in self._last_ports
+        )
+        messages = superconductor_messages(
+            uses,
+            simulation_type=self.simulation_type,
+            wave_ports=wave_ports,
+            waveport_boundary=driven.waveport_boundary if driven is not None else "pec",
+        )
+        for key, message in messages.items():
+            if key not in self._superconductor_warned:
+                self._superconductor_warned.add(key)
+                logger.warning("%s", message)
+
     def write_config(
         self,
         *,
@@ -2206,7 +3298,11 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             Path to the generated config.json
 
         Raises:
-            ValueError: If mesh() hasn't been called yet
+            ValueError: If mesh() hasn't been called yet. For a mesh taken
+                with reuse_mesh(), also if a mesh input changed since, a
+                periodic mesh is used with an absorbing wall and no Floquet
+                solve, the configuration is invalid, or a driven simulation
+                excites no port of the mesh.
 
         Example:
             >>> result = sim.mesh("./sim")
@@ -2232,31 +3328,36 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             )
 
         stack = self._resolve_stack()
+        if self._mesh_reused:
+            # A mesh from another sim: check it still fits, sync Port settings
+            self._check_reused_mesh(stack)
         electrostatic_config = self._get_problem_settings("electrostatic")
         terminals = getattr(self, "terminals", None)
 
-        # Thread impedance boundary configs through hints
-        hints = dict(self._hints)
-        if self._impedance_boundaries:
-            hints["_impedance_boundaries"] = self._impedance_boundaries
-        if getattr(self, "metallic_boundaries", False):
-            hints["_metallic_boundaries"] = True
-        if getattr(self, "conductor_boundary", "conductivity") == "pec":
-            hints["_conductor_boundary"] = "pec"
-
-        # BoundaryMode voltage/impedance postprocessing paths. They do not
-        # affect the 2D eigenproblem; the boundary-mode sim declares them.
-        mode_postprocessing = getattr(self, "mode_postprocessing", None)
-        if mode_postprocessing is not None:
-            postprocessing = mode_postprocessing()
-            if postprocessing:
-                hints["_mode_postprocessing"] = postprocessing
-
-        # The 2D mesh of a cross-section has its own axes; the config
-        # generator writes material tensors in them (_to_section_frame).
-        cross_section = getattr(self, "cross_section", None)
-        if cross_section is not None:
-            hints["_cross_section_axis"] = cross_section.axis
+        absorbing, metallic, pec_default = self._outer_wall()
+        # The automatic PEC default (pec_default) is a convenience: it only
+        # applies where the mesh has an outer-boundary group to carry it. An
+        # explicit metallic_boundaries=True is not automatic, so it still
+        # reaches the strict check in the config generator.
+        boundary_groups = self._last_mesh_result.groups.get("boundary_surfaces", {})
+        has_outer = boundary_groups.get("absorbing") is not None
+        if pec_default and not has_outer:
+            metallic = False
+        if pec_default and not self._pec_default_noted:
+            self._pec_default_noted = True
+            if has_outer:
+                logger.info(
+                    "Wave ports: the outer wall is PEC, matching the port "
+                    "eigenproblem. Set absorbing_boundary=True to keep an "
+                    "absorbing wall."
+                )
+            else:
+                logger.info(
+                    "Wave ports: the mesh has no outer-boundary group (for "
+                    "example an airbox with zero margin), so the default PEC "
+                    "outer wall has nothing to attach to and no outer-wall "
+                    "entry is written."
+                )
 
         config_path = gen_write_config(
             mesh_result=self._last_mesh_result,
@@ -2268,13 +3369,18 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             numerical_config=self.solver,
             refinement_config=self.refinement,
             boundary_mode_config=self._get_problem_settings("boundary_mode"),
-            absorbing_boundary=self.absorbing_boundary,
+            absorbing_boundary=absorbing,
             absorbing_order=self.absorbing_order,
-            hints=hints,
             electrostatic_config=electrostatic_config,
             terminals=terminals or [],
             resolved_terminals=self._config_terminals(self._last_mesh_result.groups),
+            impedance_boundaries=self._impedance_boundaries,
+            metallic_boundaries=metallic,
+            **self._config_options(),
+            magnetostatic_config=self._get_problem_settings("magnetostatic"),
+            superconductors=self.superconductors,
         )
+        self._warn_superconductors(stack)
 
         # Validate mesh and config unless this is a photonic workflow.
         if not photonic and validate_mesh:
@@ -2287,6 +3393,73 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     # -------------------------------------------------------------------------
     # Cloud: fine-grained control
     # -------------------------------------------------------------------------
+
+    def estimate_resources(
+        self, *, machine_memory_gib: float | None = None
+    ) -> ResourceEstimate:
+        """Estimate the peak memory and the solve time of this simulation.
+
+        Call it after :meth:`mesh` and :meth:`write_config`: it reads the mesh
+        statistics and the written ``config.json`` and changes nothing. The
+        number of unknowns is counted in the generated mesh. Memory is the
+        figure to rely on (typical error 4 to 16 % for driven and eigenmode
+        runs); time is given as a range only. Solvers and linear solvers
+        without a fit get no estimate (``available`` is ``False``).
+
+        Args:
+            machine_memory_gib: Memory per node (GiB) to compare the estimate
+                with. ``None`` takes the largest successful run in the fitted
+                data, 194.55 GiB on 95 MPI processes, which is not a limit of
+                the cloud service.
+
+        Returns:
+            The :class:`~gsim.palace.estimate.ResourceEstimate`.
+
+        Example:
+            >>> sim.mesh()
+            >>> sim.write_config()
+            >>> estimate = sim.estimate_resources()
+            >>> print(estimate)
+        """
+        import json
+
+        from gsim.palace.estimate import (
+            estimate_from_inputs,
+            unavailable_estimate,
+        )
+
+        result = self._last_mesh_result
+        if result is None:
+            return unavailable_estimate(
+                "no mesh: call mesh() first", machine_memory_gib=machine_memory_gib
+            )
+        config_path = getattr(result, "config_path", None)
+        if config_path is None and self._output_dir is not None:
+            config_path = self._output_dir / "config.json"
+        if config_path is None or not Path(config_path).is_file():
+            return unavailable_estimate(
+                "no config.json: call write_config() first",
+                machine_memory_gib=machine_memory_gib,
+            )
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        return estimate_from_inputs(
+            config,
+            getattr(result, "mesh_stats", None),
+            machine_memory_gib=machine_memory_gib,
+        )
+
+    def _log_resource_estimate(self) -> None:
+        """Log the resource estimate before a job is prepared for upload.
+
+        The estimate is advice: whatever goes wrong while making it is logged
+        at debug level and never stops the upload.
+        """
+        from gsim.palace.estimate import log_estimate
+
+        try:
+            log_estimate(self.estimate_resources())
+        except Exception:
+            logger.debug("Palace resource estimate failed", exc_info=True)
 
     def _prepare_upload_dir(self) -> Path:
         """Prepare a temp directory with all config/mesh files for upload.
@@ -2305,6 +3478,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         # Always (re)generate config.json to reflect current driven settings
         self.write_config()
+        self._log_resource_estimate()
 
         # Copy input files to a temp dir so we don't destroy the user's directory
         tmp = Path(tempfile.mkdtemp(prefix="palace_"))
@@ -2326,6 +3500,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         num_threads: int | None = None,
         verbose: bool = True,
         remedy: str | None = None,
+        log_path: str | Path | None = None,
     ) -> SParams | PalaceTextResults | dict[str, Path]:
         """Run simulation locally using Palace.
 
@@ -2343,9 +3518,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 If provided, runs Palace directly and overrides
                 ``use_apptainer``.
                 If None, tries PALACE_EXECUTABLE, then ``./bin/palace``,
-                then ``palace`` on PATH.
-            use_apptainer: If True (default), run via Apptainer using SIF file.
-                If False, run Palace executable directly.
+                then PALACE_BIN, then ``palace`` on PATH.
+            use_apptainer: If True, run via Apptainer using SIF file.
+                If False (default), run Palace executable directly.
                 Ignored when ``palace_executable`` is explicitly provided.
             num_processes: Number of MPI processes. If None (default), a
                 problem-size-aware default is chosen: 2D mode-analysis runs
@@ -2358,6 +3533,10 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 omitted, defaults to the number of physical CPU cores so
                 shared-memory parallelism is used.
             verbose: Print progress messages and stream Palace output in real time
+            log_path: Optional file for combined solver output, retained on
+                success and failure even when verbose is False. A relative
+                path is resolved against the current working directory, not
+                the run directory.
             remedy: A second way out of a dead Palace runtime, named at the
                 end of the abort report beyond pointing ``PALACE_BIN``
                 somewhere else. A caller with no other way out gives none.
@@ -2378,17 +3557,20 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 whether the runtime or the model is at fault.
 
         Example:
-            >>> # Using Apptainer (default)
+            >>> # Using Apptainer with PALACE_SIF
             >>> import os
             >>> os.environ["PALACE_SIF"] = "/path/to/Palace.sif"
-            >>> results = sim.run_local()
+            >>> results = sim.run_local(use_apptainer=True)
             >>>
-            >>> # Using Apptainer with explicit path
-            >>> results = sim.run_local(palace_sif_path="/path/to/Palace.sif")
+            >>> # Using Apptainer with an explicit SIF path
+            >>> results = sim.run_local(
+            ...     use_apptainer=True, palace_sif_path="/path/to/Palace.sif"
+            ... )
             >>>
             >>> # Auto-discovery with no options:
-            >>> # prefers local ./bin/palace if present,
-            >>> # otherwise falls back to local SIF or PATH executable
+            >>> # PALACE_EXECUTABLE, then local ./bin/palace, then PALACE_BIN,
+            >>> # then palace on PATH
+            >>> # (a SIF is used only with use_apptainer=True)
             >>> results = sim.run_local()
             >>>
             >>> # Using direct Palace with custom executable path
@@ -2398,9 +3580,16 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             >>> # For DrivenSim: `results` is SParams -> results.s21.db
             >>> # For eigen / electrostatic: `results` is dict[str, Path]
         """
+        import json
         import subprocess
 
-        from gsim.palace.runtime import local_abort_report, resolve_launch, run_palace
+        from gsim.palace.runtime import (
+            launch_version,
+            local_abort_report,
+            resolve_launch,
+            run_palace,
+            strip_crack,
+        )
 
         if self._output_dir is None:
             raise ValueError("Output directory not set. Call set_output_dir() first.")
@@ -2478,7 +3667,38 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             else:
                 logger.warning("%s", msg)
 
+        # A Palace known to be older than 0.19 rejects "Crack" and always cracks,
+        # so it is handed a copy without the key. config.json keeps it for a later
+        # run on a newer Palace and for an upload; the copy sits beside it so the
+        # relative paths in it still hold. Its name is made up by mkstemp, so a
+        # file of the user's in this folder is never overwritten or removed.
+        run_config = config_path
+        local_config = None
+        config_text = config_path.read_text()
+        has_crack = '"Crack"' in config_text
+        # The version is asked for only when something depends on it.
+        version = launch_version(launch) if has_crack or self.superconductors else None
+        if has_crack:
+            config = json.loads(config_text)
+            stripped = strip_crack(config, version)
+            if stripped is not config:
+                local_config = stripped
+        if self.superconductors and json.loads(config_text).get("Boundaries", {}).get(
+            "Impedance"
+        ):
+            from gsim.palace._superconductor import version_warning
+
+            if message := version_warning(version):
+                logger.warning("%s", message)
+
         try:
+            if local_config is not None:
+                handle, name = tempfile.mkstemp(
+                    dir=output_dir, prefix="config.", suffix=".json"
+                )
+                run_config = Path(name)
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    json.dump(local_config, stream, indent=4)
             run_palace(
                 launch,
                 cwd=output_dir,
@@ -2486,6 +3706,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 num_threads=num_threads,
                 verbose=verbose,
                 emit=_emit_info,
+                log_path=log_path,
+                config=run_config.name,
             )
         except subprocess.CalledProcessError as failure:
             raise RuntimeError(
@@ -2498,6 +3720,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                     remedy=remedy,
                 )
             ) from failure
+        finally:
+            if run_config != config_path:
+                run_config.unlink(missing_ok=True)
 
         if verbose:
             _emit_info("Simulation completed successfully")
@@ -2704,6 +3929,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         eigensolver_ksp_tol: float | None = None,
         eigensolver_max_size: int | None = None,
         eigensolver_verbose: int | None = None,
+        eigensolver_max_its: int | None = None,
+        eigensolver_complex_coarse_solve: bool | None = None,
     ) -> None:
         """Add a single element wave port.
 
@@ -2732,6 +3959,17 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 pick its own default.
             eigensolver_verbose: Palace Verbose level for this port's
                 mode solve. None uses Palace's own default.
+            eigensolver_max_its: Palace MaxIts (GMRES iteration limit of
+                the linear solve inside the eigenvalue iteration) for this
+                port's mode solve. None uses Palace's own default (45).
+                Raise it when the two ends of a uniform line report
+                different propagation constants in ``palace.log``.
+            eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+                this port's mode solve: True factorizes the complex system
+                exactly, False uses a real-valued approximation. None
+                inherits the simulation's linear-solver setting
+                (``complex_coarse_solve``, True by default). Needs Palace
+                v0.19 or later.
 
         Example:
             >>> sim.add_wave_port(
@@ -2760,8 +3998,131 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 eigensolver_ksp_tol=eigensolver_ksp_tol,
                 eigensolver_max_size=eigensolver_max_size,
                 eigensolver_verbose=eigensolver_verbose,
+                eigensolver_max_its=eigensolver_max_its,
+                eigensolver_complex_coarse_solve=eigensolver_complex_coarse_solve,
             )
         )
+
+    def add_multimode_wave_port(
+        self,
+        name: str,
+        *,
+        modes: Sequence[int],
+        layer: str | None = None,
+        active_mode: int = 1,
+        excite: Literal["active", "all"] = "active",
+        pilot_paths: Mapping[int, Sequence[Sequence[float]]] | None = None,
+        z_margin: float = 0.0,
+        lateral_margin: float = 0.0,
+        max_size: bool = False,
+        excited: bool = True,
+        offset: float = 0.0,
+        eigensolver_type: Literal["Default", "SLEPc", "ARPACK"] | None = None,
+        eigensolver_tol: float | None = None,
+        eigensolver_ksp_tol: float | None = None,
+        eigensolver_max_size: int | None = None,
+        eigensolver_verbose: int | None = None,
+        eigensolver_max_its: int | None = None,
+        eigensolver_complex_coarse_solve: bool | None = None,
+    ) -> None:
+        """Add a wave port that follows several modes on one port face.
+
+        The port keeps one boundary surface. Palace gets one ``WavePort``
+        entry per mode on that surface: the entry of ``active_mode`` keeps the
+        port's own index and terminates the face, and every other mode is an
+        observation-only entry (``"Active": false``) with an index after all
+        the ports, so the active entry always has the lowest index of its
+        face, which Palace requires. Every entry solves its own 2D port
+        mode, and every entry is measured, so ``port-S.csv`` gets a column per
+        entry and excitation. The map from Palace index to (port, mode,
+        active) is written next to ``config.json`` as ``port_modes.json``.
+
+        Only the active entry loads the face. A wave that arrives in another
+        mode is not matched there, so the S-parameters of the observed modes
+        carry a reflection error of the order of the relative difference of
+        the wave numbers. The error is zero for the active mode. To get every
+        mode with the active-mode accuracy, run once per mode with that mode
+        as ``active_mode`` and use only the columns of the active entries.
+
+        Args:
+            name: Port name (must match a component port at the signal center).
+            modes: The Palace mode numbers (1-based) to follow on this face,
+                for example ``(1, 2, 3)``. Must contain ``active_mode``.
+            layer: Target conductor layer.
+            active_mode: The mode that terminates the face.
+            excite: ``"active"`` excites only the active entry (one excitation
+                per port); ``"all"`` excites every entry, which gives a column
+                per mode but excites the unmatched modes with an amplitude
+                that is off by the same mismatch.
+            pilot_paths: Optional ``{mode: points}``. Each path is an open
+                polyline of ``(x, y, z)`` points in um across the face, from
+                the signal (high-potential) conductor to the reference, and
+                becomes that entry's ``VoltagePath``: Palace flips the mode so
+                the line integral of ``E`` along it is positive, which pins the
+                sign of the mode, and writes the voltage to ``port-V.csv``.
+            z_margin: Margin in z direction.
+            lateral_margin: Margin in x/y directions.
+            max_size: Fill the full simulation domain boundary on that side.
+            excited: Whether the port is excited at all.
+            offset: Offset distance used for scattering parameter de-embedding.
+            eigensolver_type: Palace SolverType of the 2D mode eigenproblem.
+            eigensolver_tol: Palace EigenTol of the mode solve.
+            eigensolver_ksp_tol: Palace KSPTol of the mode solve.
+            eigensolver_max_size: Palace MaxSize of the mode solve.
+            eigensolver_verbose: Palace Verbose level of the mode solve.
+            eigensolver_max_its: Palace MaxIts of the mode solve.
+            eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve of
+                the mode solve (Palace v0.19 or later).
+
+        Raises:
+            ValueError: If this is not a driven simulation, or the modes,
+                active mode or pilot paths are inconsistent.
+
+        Example:
+            >>> sim.add_multimode_wave_port(
+            ...     "o1",
+            ...     layer="metal3",
+            ...     modes=(1, 2, 3),
+            ...     active_mode=1,
+            ...     max_size=True,
+            ... )
+        """
+        if self.simulation_type != "driven":
+            raise ValueError(
+                "A multimode wave port is a driven-simulation feature, not "
+                f"{self.simulation_type!r}."
+            )
+        paths = (
+            {
+                int(mode): [[float(c) for c in point] for point in path]
+                for mode, path in pilot_paths.items()
+            }
+            if pilot_paths
+            else None
+        )
+        config = WavePortConfig(
+            name=name,
+            layer=layer,
+            z_margin=z_margin,
+            lateral_margin=lateral_margin,
+            max_size=max_size,
+            mode=active_mode,
+            modes=tuple(int(m) for m in modes),
+            active_mode=active_mode,
+            excite_modes=excite,
+            pilot_paths=paths,
+            excited=excited,
+            offset=offset,
+            eigensolver_type=eigensolver_type,
+            eigensolver_tol=eigensolver_tol,
+            eigensolver_ksp_tol=eigensolver_ksp_tol,
+            eigensolver_max_size=eigensolver_max_size,
+            eigensolver_verbose=eigensolver_verbose,
+            eigensolver_max_its=eigensolver_max_its,
+            eigensolver_complex_coarse_solve=eigensolver_complex_coarse_solve,
+        )
+        self.wave_ports = [p for p in self.wave_ports if p.name != name]
+        self.wave_ports.append(config)
 
 
 class _PalaceSimBase(PalaceSimMixin, BaseModel):
@@ -2781,10 +4142,20 @@ class _PalaceSimBase(PalaceSimMixin, BaseModel):
     geometry: Geometry | None = None
     stack: LayerStack | None = None
     materials: dict[str, MaterialConfig] = Field(default_factory=dict)
+    superconductors: dict[str, SuperconductorConfig] = Field(
+        default_factory=dict,
+        description=(
+            "Superconducting conductor layers by stack layer name, set with "
+            "``set_superconductor``. A public field, so it survives saved "
+            "settings (``model_dump_json`` / ``model_validate``)."
+        ),
+    )
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     # Defaults set by each problem class
-    simulation_type: Literal["driven", "eigenmode", "electrostatic", "boundarymode"]
-    absorbing_boundary: bool
+    simulation_type: Literal[
+        "driven", "eigenmode", "electrostatic", "magnetostatic", "boundarymode"
+    ]
+    absorbing_boundary: bool | None
     absorbing_order: Literal[1, 2] = Field(
         default=2,
         description=(
@@ -2803,7 +4174,6 @@ class _PalaceSimBase(PalaceSimMixin, BaseModel):
     _airbox_config: dict[str, Any] = PrivateAttr(default_factory=dict)
     _pec_blocks: list = PrivateAttr(default_factory=list)
     _symmetry_planes: list[SymmetryPlaneConfig] = PrivateAttr(default_factory=list)
-    _hints: dict[str, Any] = PrivateAttr(default_factory=dict)
     _impedance_boundaries: list[ImpedanceBoundaryConfig] = PrivateAttr(
         default_factory=list
     )
@@ -2811,5 +4181,14 @@ class _PalaceSimBase(PalaceSimMixin, BaseModel):
     # Internal state
     _output_dir: Path | None = PrivateAttr(default=None)
     _configured_ports: bool = PrivateAttr(default=False)
+    _pec_default_noted: bool = PrivateAttr(default=False)
+    # Keys of the superconducting-layer warnings already logged
+    _superconductor_warned: set[str] = PrivateAttr(default_factory=set)
     _last_mesh_result: Any = PrivateAttr(default=None)
+    # The mesh settings the last mesh was made with, after presets and
+    # auto-sizing; ``mesh_config`` holds only what the user set
+    _last_mesh_config: MeshConfig | None = PrivateAttr(default=None)
     _last_ports: list = PrivateAttr(default_factory=list)
+    # What the mesh was made from, and whether it came from another sim
+    _mesh_fingerprint: dict[str, str] | None = PrivateAttr(default=None)
+    _mesh_reused: bool = PrivateAttr(default=False)

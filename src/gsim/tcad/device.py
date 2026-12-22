@@ -19,12 +19,15 @@ import sys
 import warnings
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import meshio
 import numpy as np
 from numpy.typing import NDArray
 from scipy.constants import epsilon_0 as EPS0  # noqa: N812
 
+from gsim.common.mesh_regions import cell_blocks, group_tags
 from gsim.tcad.doping import DopingProfile, acceptor_donor_concentrations
 from gsim.tcad.mesh import UM_TO_CM, line_group_points
 from gsim.tcad.results import BiasPoint, CarrierMap
@@ -32,11 +35,13 @@ from gsim.tcad.runtime import import_simple_physics, require_devsim
 from gsim.tcad.silicon import intrinsic_density_cm3
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from gsim.tcad.api import Contact, Interface, Materials, Solver, TCADMesh
 
 # DEVSIM keeps meshes and devices in one process-wide namespace, so every
-# sim (and every re-mesh) claims its own names: two Studies, or one Stage
-# re-run after a configuration change, would otherwise collide on the
+# sim (and every re-mesh) claims its own names: two simulations, or one
+# re-solved after a configuration change, would otherwise collide on the
 # second setup with "a mesh already exists with name ...".
 _DEVSIM_NAME_IDS = itertools.count()
 
@@ -56,6 +61,261 @@ INSULATOR_MATERIAL: str = "Oxide"
 _ELECTRODE_GROUPS: tuple[str, ...] = ("volumes", "conductor_surfaces", "pec_surfaces")
 
 
+#: DEVSIM models holding the signed edge couples and node volumes.
+SIGNED_EDGE_COUPLE: str = "SignedEdgeCouple"
+SIGNED_NODE_VOLUME: str = "SignedNodeVolume"
+
+
+#: A triangle is zero-area when ``|cross| <= rtol * (longest edge)**2``; relative,
+#: so it does not depend on the unit of the coordinates (DEVSIM's are in cm).
+_DEGENERATE_RTOL: float = 1e-12
+
+
+@dataclass(frozen=True)
+class _FoldReport:
+    """Folded edges and zero-area triangles of one Region's triangles.
+
+    Attributes:
+        folded_midpoints: ``(n, 2)`` midpoints of the folded edges.
+        degenerate_centroids: ``(m, 2)`` centroids of the zero-area triangles.
+    """
+
+    folded_midpoints: NDArray[np.float64]
+    degenerate_centroids: NDArray[np.float64]
+
+    @property
+    def clean(self) -> bool:
+        """Whether the triangles have no fold and no zero area."""
+        return not (len(self.folded_midpoints) or len(self.degenerate_centroids))
+
+
+def _folded_mesh_report(
+    xy: NDArray[np.float64], triangles: NDArray[np.int64]
+) -> _FoldReport:
+    """Find the folded edges and zero-area triangles of a Region.
+
+    An edge is folded when two of the Region's triangles share it and both
+    opposite apexes lie on the same side of its line (they overlap), or
+    when more than two triangles share it. The rule never reads the node
+    order of a triangle, so clockwise, counter-clockwise and mixed
+    orientations all pass when the triangles do not overlap. A triangle has
+    zero area when ``|cross| <= 1e-12 * (longest edge)**2``.
+
+    Args:
+        xy: ``(n_nodes, 2)`` node coordinates.
+        triangles: ``(n_triangles, 3)`` node indices.
+    """
+    xy = np.asarray(xy, dtype=np.float64)
+    triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    n_nodes = len(xy)
+    # Edge k is the one opposite node k of its triangle.
+    a, b = triangles[:, [1, 2, 0]], triangles[:, [2, 0, 1]]
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    d = xy[hi] - xy[lo]
+    r = xy[triangles] - xy[lo]
+    # Side of the apex of the edge's line, edge always taken low -> high node.
+    side = d[..., 0] * r[..., 1] - d[..., 1] * r[..., 0]
+    longest2 = np.max(np.sum(d**2, axis=-1), axis=1)
+    degenerate = np.abs(side[:, 0]) <= _DEGENERATE_RTOL * longest2
+    centroids = xy[triangles[degenerate]].mean(axis=1)
+
+    keys = (lo * n_nodes + hi).ravel()
+    sign = np.sign(side).ravel()
+    unique, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    positive = np.bincount(inverse, weights=sign > 0, minlength=len(unique))
+    negative = np.bincount(inverse, weights=sign < 0, minlength=len(unique))
+    folded = (counts > 2) | ((counts == 2) & ((positive == 2) | (negative == 2)))
+    ends = np.column_stack([unique // n_nodes, unique % n_nodes])[folded]
+    midpoints = 0.5 * (xy[ends[:, 0]] + xy[ends[:, 1]])
+    return _FoldReport(folded_midpoints=midpoints, degenerate_centroids=centroids)
+
+
+def _plural(count: int, noun: str) -> str:
+    """``"1 edge"`` or ``"3 edges"``."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _folded_mesh_message(reports: dict[str, _FoldReport], scale: float) -> str:
+    """The error text for the Regions whose report is not clean.
+
+    Args:
+        reports: Fold report of each Region by name.
+        scale: Factor from the coordinates of the reports to micrometres
+            (1e4 for DEVSIM's cm).
+    """
+
+    def where(point: NDArray[np.float64]) -> str:
+        return f"first at ({point[0] * scale:.3f}, {point[1] * scale:.3f}) um"
+
+    header = (
+        "Folded mesh: signed edge couples need non-overlapping, "
+        "non-degenerate triangles."
+    )
+    lines = [header]
+    for region, report in reports.items():
+        parts = []
+        if len(report.folded_midpoints):
+            parts.append(
+                f"{_plural(len(report.folded_midpoints), 'edge')} where "
+                f"triangles overlap, {where(report.folded_midpoints[0])}"
+            )
+        if len(report.degenerate_centroids):
+            parts.append(
+                f"{_plural(len(report.degenerate_centroids), 'zero-area triangle')}"
+                f", {where(report.degenerate_centroids[0])}"
+            )
+        if parts:
+            lines.append(f"  Region '{region}': " + "; ".join(parts))
+    lines.append("Remesh these Regions.")
+    return "\n".join(lines)
+
+
+def _region_mesh(
+    devsim: Any, device: str, region: str
+) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
+    """A Region's node coordinates (cm) and triangles, as DEVSIM holds them."""
+    xy = np.column_stack(
+        [
+            np.asarray(
+                devsim.get_node_model_values(device=device, region=region, name=axis),
+                dtype=np.float64,
+            )
+            for axis in ("x", "y")
+        ]
+    )
+    triangles = np.asarray(
+        devsim.get_element_node_list(device=device, region=region), dtype=np.int64
+    ).reshape(-1, 3)
+    return xy, triangles
+
+
+def _install_region_couples(
+    devsim: Any,
+    device: str,
+    region: str,
+    mesh: tuple[NDArray[np.float64], NDArray[np.int64]],
+) -> None:
+    """Store a Region's signed edge couples and node volumes as DEVSIM models.
+
+    The couple of an edge is the sum, over the Region's triangles holding
+    it, of ``cot(theta) / 2`` times its length, ``theta`` the triangle's
+    angle opposite the edge: the weight of the P1 finite-element
+    Laplacian. Each triangle gives both ends of each of its edges a volume
+    of ``couple * length / 4``; per triangle these add up to its area.
+    DEVSIM's own ``EdgeCouple`` and ``NodeVolume`` take ``|cot(theta)|``,
+    which differs on every obtuse triangle.
+
+    Args:
+        devsim: The DEVSIM module.
+        device: DEVSIM device name.
+        region: Region name.
+        mesh: The Region's node coordinates and triangles, as returned by
+            :func:`_region_mesh`.
+    """
+    xy, triangles = mesh
+    devsim.edge_from_node_model(device=device, region=region, node_model="node_index")
+    ends = np.column_stack(
+        [
+            np.asarray(
+                devsim.get_edge_model_values(
+                    device=device, region=region, name=f"node_index@{end}"
+                )
+            )
+            for end in ("n0", "n1")
+        ]
+    ).astype(np.int64)
+    n_nodes = xy.shape[0]
+
+    def edge_keys(a: NDArray[np.int64], b: NDArray[np.int64]) -> NDArray[np.int64]:
+        return np.minimum(a, b) * n_nodes + np.maximum(a, b)
+
+    edge_index = dict(
+        zip(edge_keys(ends[:, 0], ends[:, 1]).tolist(), itertools.count())
+    )
+
+    couples = np.zeros(ends.shape[0])
+    volumes = np.zeros(n_nodes)
+    for k in range(3):
+        apex = triangles[:, k]
+        a, b = triangles[:, (k + 1) % 3], triangles[:, (k + 2) % 3]
+        u, v = xy[a] - xy[apex], xy[b] - xy[apex]
+        cross = np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
+        half_cot = 0.5 * np.einsum("ij,ij->i", u, v) / cross
+        length = np.hypot(*(xy[a] - xy[b]).T)
+        edges = np.array([edge_index[key] for key in edge_keys(a, b).tolist()])
+        np.add.at(couples, edges, half_cot * length)
+        volume = 0.25 * half_cot * length**2
+        np.add.at(volumes, a, volume)
+        np.add.at(volumes, b, volume)
+
+    devsim.edge_solution(device=device, region=region, name=SIGNED_EDGE_COUPLE)
+    devsim.set_edge_values(
+        device=device, region=region, name=SIGNED_EDGE_COUPLE, values=list(couples)
+    )
+    devsim.node_solution(device=device, region=region, name=SIGNED_NODE_VOLUME)
+    devsim.set_node_values(
+        device=device, region=region, name=SIGNED_NODE_VOLUME, values=list(volumes)
+    )
+
+
+def _install_signed_couples(devsim: Any, device: str, regions: Iterable[str]) -> None:
+    """Make DEVSIM assemble the device with signed couples and volumes.
+
+    Installs :func:`_install_region_couples` in every Region and points
+    the device's ``edge_couple_model`` and ``node_volume_model``
+    parameters at them. The parameters are set on the device alone, so
+    other DEVSIM devices in the process keep their own.
+
+    Every Region is first checked for a folded mesh (overlapping or
+    zero-area triangles, see :func:`_folded_mesh_report`); one
+    ``ValueError`` names all bad Regions and nothing is installed.
+
+    Only the nodal and edge couples are replaced. DEVSIM's element-edge
+    and ``edge_volume_model`` assembly keep their own ``|cot|`` models;
+    no equation gsim builds reads them.
+    """
+    regions = list(regions)
+    reports = {}
+    meshes = {}
+    for region in regions:
+        meshes[region] = _region_mesh(devsim, device, region)
+        report = _folded_mesh_report(*meshes[region])
+        if not report.clean:
+            reports[region] = report
+    if reports:
+        raise ValueError(_folded_mesh_message(reports, scale=1.0 / UM_TO_CM))
+    for region in regions:
+        _install_region_couples(devsim, device, region, meshes[region])
+    devsim.set_parameter(
+        device=device, name="edge_couple_model", value=SIGNED_EDGE_COUPLE
+    )
+    devsim.set_parameter(
+        device=device, name="node_volume_model", value=SIGNED_NODE_VOLUME
+    )
+
+
+def _node_keys(points_cm: NDArray[np.float64]) -> list[tuple[int, int]]:
+    """Node coordinates as hashable keys, rounded far below any element."""
+    return [
+        (round(float(x) / _NODE_KEY_CM), round(float(y) / _NODE_KEY_CM))
+        for x, y in points_cm
+    ]
+
+
+def _region_nodes(devsim: Any, device: str, region: str) -> dict[tuple[int, int], int]:
+    """DEVSIM's node index of *region* at each coordinate key."""
+    coords = np.column_stack(
+        [
+            np.asarray(
+                devsim.get_node_model_values(device=device, region=region, name=axis),
+                dtype=np.float64,
+            )
+            for axis in ("x", "y")
+        ]
+    )
+    return {key: i for i, key in enumerate(_node_keys(coords))}
+
+
 def _unique_devsim_name(kind: str) -> str:
     """Return a process-unique DEVSIM mesh or device name."""
     return f"gsim_tcad_{kind}_{next(_DEVSIM_NAME_IDS)}"
@@ -73,6 +333,106 @@ def _release_gsim_devices(devsim: Any) -> None:
         with suppress(Exception):
             devsim.delete_device(device=name)
         _LIVE_DEVICES.discard(name)
+
+
+@dataclass(frozen=True)
+class _ContactEnd:
+    """A node of another Region on a Contact's curve, claimed by the Contact.
+
+    Attributes:
+        name: Mesh point group and DEVSIM contact holding the node.
+        region: The Region the node belongs to.
+        point: Its in-plane coordinates, in the mesh's unit.
+    """
+
+    name: str
+    region: str
+    point: tuple[float, float]
+
+
+def _write_contact_ends(
+    src: Path, dst: Path, contact_regions: dict[str, str], solved: list[str]
+) -> dict[str, list[_ContactEnd]]:
+    """Copy a gmsh mesh, adding a point group for every end of a Contact.
+
+    A Contact's curve touches the other solved Regions at its end points:
+    an Interface to the next doped Region, or the oxide. Each such node of
+    another Region gets a point group of its own, so DEVSIM can make it a
+    contact of that Region.
+
+    Returns:
+        The ends of each Contact that has any; the mesh is written only
+        when there are some.
+    """
+    mesh = meshio.read(str(src), file_format="gmsh")
+    lines, line_tags = cell_blocks(mesh, "line")
+    triangles, triangle_tags = cell_blocks(mesh, "triangle")
+    curves = group_tags(mesh, dim=1)
+    surfaces = group_tags(mesh, dim=2)
+    taken = {str(name) for name in mesh.field_data}
+    region_nodes = {
+        region: set(triangles[triangle_tags == surfaces[region]].ravel().tolist())
+        for region in solved
+        if region in surfaces
+    }
+    next_tag = 1 + max(int(np.asarray(v)[0]) for v in mesh.field_data.values())
+    contact_curves = {
+        contact: set(lines[line_tags == curves[contact]].ravel().tolist())
+        for contact in contact_regions
+    }
+    # A node on another Contact's curve in its own Region is that
+    # Contact's: two Contacts meeting at a point keep their own nodes.
+    held = {
+        (region, node)
+        for contact, region in contact_regions.items()
+        for node in contact_curves[contact]
+    }
+    ends: dict[str, list[_ContactEnd]] = {}
+    groups: list[tuple[str, int, int]] = []
+    for contact, region in contact_regions.items():
+        curve = contact_curves[contact] & region_nodes.get(region, set())
+        for other, nodes in region_nodes.items():
+            if other == region:
+                continue
+            for node in sorted(curve & nodes):
+                if (other, node) in held:
+                    continue
+                # The first Contact, in declaration order, to reach a node
+                # keeps it: a node takes one boundary condition only.
+                held.add((other, node))
+                name = f"{contact}_end_{other}_{node}"
+                while name in taken:
+                    name += "_"
+                taken.add(name)
+                groups.append((name, next_tag, node))
+                next_tag += 1
+                x, y = mesh.points[node, :2]
+                ends.setdefault(contact, []).append(
+                    _ContactEnd(name=name, region=other, point=(float(x), float(y)))
+                )
+    if not groups:
+        return ends
+    physical = list(mesh.cell_data["gmsh:physical"])
+    geometrical = list(mesh.cell_data.get("gmsh:geometrical", physical))
+    cells = list(mesh.cells)
+    field_data = dict(mesh.field_data)
+    for name, tag, node in groups:
+        cells.append(meshio.CellBlock("vertex", np.array([[node]])))
+        physical.append(np.array([tag]))
+        geometrical.append(np.array([tag]))
+        field_data[name] = np.array([tag, 0])
+    meshio.write(
+        str(dst),
+        meshio.Mesh(
+            mesh.points,
+            cells,
+            cell_data={"gmsh:physical": physical, "gmsh:geometrical": geometrical},
+            field_data=field_data,
+        ),
+        file_format="gmsh22",
+        binary=False,
+    )
+    return ends
 
 
 @dataclass(frozen=True)
@@ -279,6 +639,7 @@ class Device:
     mesh_name: str | None = None
     dd_initialized: bool = False
     current_bias: dict[str, float] = field(default_factory=dict)
+    contact_ends: dict[str, list[_ContactEnd]] = field(default_factory=dict)
 
     _CONTINUITY_EQUATIONS: ClassVar[dict[str, str]] = {
         "Potential": "PotentialEquation",
@@ -318,12 +679,15 @@ class Device:
         self.mesh_name = None
         self.dd_initialized = False
         self.current_bias = {}
+        self.contact_ends = {}
 
     def setup(self, name: str | None = None) -> str:
         """Create the DEVSIM device from the shared mesh.
 
         Loads the cm-scaled mesh, registers one DEVSIM region per doped
         and insulating mesh region and one contact per declared contact,
+        plus one per node of another Region at a contact's ends (written
+        as point groups into ``<mesh>_contact_ends.msh`` beside the mesh),
         applies the doping node models, and sets up the potential-only
         physics.
 
@@ -364,7 +728,17 @@ class Device:
 
         mesh_name = _unique_devsim_name("mesh")
         self.mesh_name = mesh_name
-        devsim.create_gmsh_mesh(mesh=mesh_name, file=str(self.mesh.devsim_mesh_path))
+        mesh_path = self.mesh.devsim_mesh_path
+        ends_path = mesh_path.with_name(f"{mesh_path.stem}_contact_ends.msh")
+        self.contact_ends = _write_contact_ends(
+            mesh_path,
+            ends_path,
+            layout.contact_regions,
+            [*layout.regions, *layout.insulators],
+        )
+        devsim.create_gmsh_mesh(
+            mesh=mesh_name, file=str(ends_path if self.contact_ends else mesh_path)
+        )
         for region in layout.regions:
             devsim.add_gmsh_region(
                 mesh=mesh_name,
@@ -387,6 +761,14 @@ class Device:
                 material="metal",
                 name=contact.name,
             )
+        for end in (end for ends in self.contact_ends.values() for end in ends):
+            devsim.add_gmsh_contact(
+                mesh=mesh_name,
+                gmsh_name=end.name,
+                region=end.region,
+                material="metal",
+                name=end.name,
+            )
         for interface, (region_a, region_b) in layout.interface_regions.items():
             devsim.add_gmsh_interface(
                 mesh=mesh_name,
@@ -400,10 +782,23 @@ class Device:
         self.name = device
         _LIVE_DEVICES.add(device)
         try:
+            # DEVSIM's own couples misread obtuse triangles; see
+            # _install_region_couples.
+            _install_signed_couples(
+                devsim, device, [*layout.regions, *layout.insulators]
+            )
             bound = self._bind_insulator_interfaces(devsim, device)
             for region in layout.regions:
                 self._apply_doping(devsim, device, region)
                 sp.SetSiliconParameters(device, region, self.materials.temperature_k)
+                # In DEVSIM's own vacuum value, which is rounded: the default
+                # then reproduces simple_physics' product exactly.
+                devsim.set_parameter(
+                    device=device,
+                    region=region,
+                    name="Permittivity",
+                    value=self.materials.semiconductor_permittivity * sp.eps_0,
+                )
                 # simple_physics keeps n_i at its 300 K value whatever the
                 # temperature; the SRH trap densities n1 = p1 = n_i follow.
                 n_i = intrinsic_density_cm3(self.materials.temperature_k)
@@ -438,6 +833,7 @@ class Device:
                     device, layout.contact_regions[contact.name], contact.name, True
                 )
                 self.current_bias[contact.name] = 0.0
+            self._hold_contact_ends(devsim, sp, device)
             for interface in (*layout.interface_regions, *bound):
                 self._interface_continuity(devsim, sp, device, interface, "Potential")
         except BaseException:
@@ -514,31 +910,8 @@ class Device:
         if not layout.insulator_interfaces:
             return []
         mesh_path = self.mesh.devsim_mesh_path
-
-        def keys(points_cm: NDArray[np.float64]) -> list[tuple[int, int]]:
-            """Coordinates as hashable keys, rounded far below any element."""
-            return [
-                (round(float(x) / _NODE_KEY_CM), round(float(y) / _NODE_KEY_CM))
-                for x, y in points_cm
-            ]
-
-        def region_nodes(region: str) -> dict[tuple[int, int], int]:
-            """DEVSIM's node index of *region* at each coordinate key."""
-            coords = np.column_stack(
-                [
-                    np.asarray(
-                        devsim.get_node_model_values(
-                            device=device, region=region, name=axis
-                        ),
-                        dtype=np.float64,
-                    )
-                    for axis in ("x", "y")
-                ]
-            )
-            return {key: i for i, key in enumerate(keys(coords))}
-
         nodes = {
-            region: region_nodes(region)
+            region: _region_nodes(devsim, device, region)
             for pair in layout.insulator_interfaces.values()
             for region in pair
         }
@@ -548,7 +921,7 @@ class Device:
                 *(contact.name for contact in self.contacts),
                 *layout.interface_regions,
             )
-            for key in keys(line_group_points(mesh_path, name))
+            for key in _node_keys(line_group_points(mesh_path, name))
         }
 
         bound: list[str] = []
@@ -556,7 +929,7 @@ class Device:
         for name, (other, insulator) in layout.insulator_interfaces.items():
             free = [
                 key
-                for key in keys(line_group_points(mesh_path, name))
+                for key in _node_keys(line_group_points(mesh_path, name))
                 if key not in taken
             ]
             shared = [
@@ -588,6 +961,57 @@ class Device:
                 stacklevel=2,
             )
         return bound
+
+    def _hold_contact_ends(self, devsim: Any, sp: Any, device: str) -> None:
+        """Hold the claimed end nodes at their Contact's potential.
+
+        A doped Region's end node is an ohmic contact of its own doping,
+        as the Contact's own nodes are. An insulator's end node takes the
+        potential the Contact holds at the same point. Both answer to the
+        Contact's circuit node, so their charge and current are the
+        Contact's.
+        """
+        layout = self.layout
+        n_i = intrinsic_density_cm3(self.materials.temperature_k)
+        for contact, ends in self.contact_ends.items():
+            region = layout.contact_regions[contact]
+            bias = sp.GetContactBiasName(contact)
+            v_t = float(devsim.get_parameter(device=device, region=region, name="V_t"))
+            profiles = [p for p in self.doping if p.region == region]
+            for end in ends:
+                if end.region in layout.regions:
+                    # simple_physics' own ohmic condition.
+                    equilibrium = (
+                        f"ifelse(NetDoping > 0, V_t*log({sp.celec_model}/n_i), "
+                        f"-V_t*log({sp.chole_model}/n_i))"
+                    )
+                else:
+                    x_um, y_um = (value / UM_TO_CM for value in end.point)
+                    acceptors, donors = acceptor_donor_concentrations(
+                        profiles, np.array([x_um]), np.array([y_um])
+                    )
+                    net = float(donors[0] - acceptors[0])
+                    equilibrium = repr(v_t * math.asinh(net / (2.0 * n_i)))
+                model = f"{end.name}nodemodel"
+                for model_name, equation in (
+                    (model, f"Potential - {bias} - {equilibrium}"),
+                    (f"{model}:Potential", "1"),
+                    (f"{model}:{bias}", "-1"),
+                ):
+                    devsim.contact_node_model(
+                        device=device,
+                        contact=end.name,
+                        name=model_name,
+                        equation=equation,
+                    )
+                devsim.contact_equation(
+                    device=device,
+                    contact=end.name,
+                    name="PotentialEquation",
+                    node_model=model,
+                    edge_charge_model="PotentialEdgeFlux",
+                    circuit_node=bias,
+                )
 
     # ------------------------------------------------------------------
     # Solving
@@ -674,8 +1098,60 @@ class Device:
         for interface in self.layout.interface_regions:
             self._interface_continuity(devsim, sp, device, interface, "Electrons")
             self._interface_continuity(devsim, sp, device, interface, "Holes")
+        self._hold_contact_end_carriers(devsim, sp, device)
         self._solve_dc(devsim)
         self.dd_initialized = True
+
+    def _hold_contact_end_carriers(self, devsim: Any, sp: Any, device: str) -> None:
+        """Hold the carriers of doped end nodes at their equilibrium values.
+
+        The ohmic condition simple_physics puts on a Contact's own nodes,
+        with the carrier currents flowing into the Contact's circuit node.
+        """
+        for contact, ends in self.contact_ends.items():
+            bias = sp.GetContactBiasName(contact)
+            for end in ends:
+                if end.region not in self.layout.regions:
+                    continue
+                for carrier, equation, value in (
+                    (
+                        "Electrons",
+                        "ElectronContinuityEquation",
+                        (
+                            f"ifelse(NetDoping > 0, {sp.celec_model}, "
+                            f"n_i^2/{sp.chole_model})"
+                        ),
+                    ),
+                    (
+                        "Holes",
+                        "HoleContinuityEquation",
+                        (
+                            f"ifelse(NetDoping < 0, {sp.chole_model}, "
+                            f"n_i^2/{sp.celec_model})"
+                        ),
+                    ),
+                ):
+                    model = f"{end.name}node{carrier.lower()}"
+                    devsim.contact_node_model(
+                        device=device,
+                        contact=end.name,
+                        name=model,
+                        equation=f"{carrier} - {value}",
+                    )
+                    devsim.contact_node_model(
+                        device=device,
+                        contact=end.name,
+                        name=f"{model}:{carrier}",
+                        equation="1",
+                    )
+                    devsim.contact_equation(
+                        device=device,
+                        contact=end.name,
+                        name=equation,
+                        node_model=model,
+                        edge_current_model=f"{carrier[:-1]}Current",
+                        circuit_node=bias,
+                    )
 
     @staticmethod
     def _source_name(contact: str) -> str:
@@ -703,11 +1179,19 @@ class Device:
         )
 
     def _contact_charge(self, devsim: Any, contact: str) -> float:
-        """Contact charge from the potential equation in C per cm of depth."""
-        return float(
-            devsim.get_contact_charge(
-                device=self.name, contact=contact, equation="PotentialEquation"
+        """Contact charge from the potential equation in C per cm of depth.
+
+        The charge on the nodes of other Regions the Contact claimed at its
+        ends is the Contact's too.
+        """
+        names = [contact, *(end.name for end in self.contact_ends.get(contact, []))]
+        return sum(
+            float(
+                devsim.get_contact_charge(
+                    device=self.name, contact=name, equation="PotentialEquation"
+                )
             )
+            for name in names
         )
 
     def _collect_carriers(self, devsim: Any) -> CarrierMap:

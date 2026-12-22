@@ -7,17 +7,21 @@ and creating 3D geometry in gmsh.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import math
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import klayout.db as kdb
 from shapely import Polygon as ShapelyPolygon
 from shapely import STRtree, buffer, make_valid
 from shapely.ops import unary_union
 
+from gsim.common.polygon import layer_level_region
+from gsim.palace._margins import Margin, as_margin_pair
 from gsim.palace.ports.config import PortType
+from gsim.palace.ports.modes import same_face_pairs
 
 from . import gmsh_utils
 from .symmetry import DEFAULT_TOL as SYMMETRY_TOL
@@ -32,7 +36,9 @@ from .symmetry import (
 )
 
 if TYPE_CHECKING:
-    from gsim.common.stack import LayerStack
+    from collections.abc import Iterable
+
+    from gsim.common.stack import Layer, LayerStack
     from gsim.palace.models.pec import PECBlockConfig
     from gsim.palace.models.symmetry import SymmetryPlaneConfig
     from gsim.palace.ports.config import PalacePort
@@ -98,13 +104,17 @@ def is_air_like_material(
     return _contains_air_token(dielectric_name)
 
 
+PolygonKey = int | tuple[int, int] | str
+"""What ``GeometryData.polygons`` is keyed by; see :func:`polygon_keys`."""
+
+
 @dataclass
 class GeometryData:
     """Container for geometry data extracted from component."""
 
-    polygons: list  # List of (layer_num, pts_x, pts_y, holes) tuples
+    polygons: list  # List of (polygon key, pts_x, pts_y, holes) tuples
     bbox: tuple[float, float, float, float]  # (xmin, ymin, xmax, ymax)
-    layer_bboxes: dict  # layer_num -> (xmin, ymin, xmax, ymax)
+    layer_bboxes: dict  # polygon key -> (xmin, ymin, xmax, ymax)
 
 
 @dataclass(frozen=True)
@@ -174,8 +184,8 @@ def resolve_dielectric_regions(
     margin_x: float,
     margin_y: float | None = None,
     air_margin: float = 0.0,
-    airbox_margin_x: float | None = None,
-    airbox_margin_y: float | None = None,
+    airbox_margin_x: Margin | None = None,
+    airbox_margin_y: Margin | None = None,
     airbox_z_above: float | None = None,
     airbox_z_below: float | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -185,6 +195,9 @@ def resolve_dielectric_regions(
     This is the source of truth for background dielectric boxes in Palace
     meshing. It is shared by both 3D and native 2D mesh builders so stack
     material selection stays consistent across solvers.
+
+    ``airbox_margin_x`` / ``airbox_margin_y`` are a number (both sides) or a
+    ``(low, high)`` pair: the airbox spans ``xmin - low`` to ``xmax + high``.
 
     With a *symmetry_plane*, the full-model regions are cut at the plane and
     regions that end up empty are dropped. A plane outside the domain raises
@@ -201,6 +214,8 @@ def resolve_dielectric_regions(
         airbox_z_above = air_margin
     if airbox_z_below is None:
         airbox_z_below = air_margin
+    ax_low, ax_high = as_margin_pair(airbox_margin_x)
+    ay_low, ay_high = as_margin_pair(airbox_margin_y)
 
     xmin0, ymin0, xmax0, ymax0 = geometry.bbox
     xmin_air = xmin0 - margin_x
@@ -211,8 +226,10 @@ def resolve_dielectric_regions(
     use_airbox = any(
         m > 0.0
         for m in (
-            airbox_margin_x,
-            airbox_margin_y,
+            ax_low,
+            ax_high,
+            ay_low,
+            ay_high,
             airbox_z_above,
             airbox_z_below,
         )
@@ -272,10 +289,10 @@ def resolve_dielectric_regions(
             DielectricRegion(
                 name="airbox",
                 material="airbox",
-                xmin=xmin_air - airbox_margin_x,
-                ymin=ymin_air - airbox_margin_y,
-                xmax=xmax_air + airbox_margin_x,
-                ymax=ymax_air + airbox_margin_y,
+                xmin=xmin_air - ax_low,
+                ymin=ymin_air - ay_low,
+                xmax=xmax_air + ax_high,
+                ymax=ymax_air + ay_high,
                 zmin=z_min_all - airbox_z_below,
                 zmax=z_max_all + airbox_z_above,
             )
@@ -343,6 +360,47 @@ def _verify_symmetry(regions: dict, plane: SymmetryPlaneConfig, dbu: float) -> N
         )
 
 
+def polygon_keys(stack: LayerStack) -> dict[str, PolygonKey]:
+    """Key under which ``extract_geometry`` files the polygons of each level.
+
+    * A level whose layer is a boolean expression (``Layer.derived_source``,
+      e.g. ``WG - DEEP_ETCH``) is keyed by its name: its polygons are the
+      evaluated region, which no GDS layer holds.
+    * A level drawn on a GDS layer number that another level uses with a
+      different datatype is keyed by its ``(layer, datatype)`` tuple, so the
+      two do not receive each other's polygons.
+    * Any other level is keyed by its GDS layer number, as it always was; levels
+      on the same tuple (e.g. a MIM dielectric and its top plate) share a key.
+    """
+    datatypes: dict[int, set[int]] = {}
+    for layer in stack.layers.values():
+        if layer.derived_source is None:
+            number, datatype = layer.gds_layer
+            datatypes.setdefault(number, set()).add(datatype)
+    keys: dict[str, PolygonKey] = {}
+    for name, layer in stack.layers.items():
+        number, datatype = layer.gds_layer
+        if layer.derived_source is not None:
+            keys[name] = name
+        elif len(datatypes[number]) > 1:
+            keys[name] = (number, datatype)
+        else:
+            keys[name] = number
+    return keys
+
+
+def _boolean_level_polygons(component, level) -> list[kdb.Polygon]:
+    """Merged polygons of the region a boolean stack level covers.
+
+    Evaluated by :func:`gsim.common.polygon.layer_level_region`, as the FDTD
+    route does, so both routes mesh the same region.
+    """
+    region = layer_level_region(component, level).dup()
+    # KLayout's default merge can produce self-touching rings
+    region.min_coherence = True
+    return list(region.each_merged())
+
+
 def extract_geometry(
     component,
     stack: LayerStack,
@@ -351,6 +409,11 @@ def extract_geometry(
     symmetry_plane: SymmetryPlaneConfig | None = None,
 ) -> GeometryData:
     """Extract polygon geometry from a gdsfactory component.
+
+    Plain levels get the raw polygons of their GDS layer. A level whose layer
+    is a boolean expression of the PDK stack (``Layer.derived_source``) gets
+    the evaluated region instead, as the FDTD route resolves it. Polygons are
+    keyed as :func:`polygon_keys` says.
 
     Args:
         component: gdsfactory Component
@@ -373,7 +436,8 @@ def extract_geometry(
     dbu = component.kcl.layout.dbu
     if symmetry_plane is not None:
         plane_position_dbu(symmetry_plane, dbu=dbu)
-    full_regions: dict[tuple[int, int], kdb.Region] = {}
+    # keyed by GDS tuple, or by level name for a boolean level
+    full_regions: dict[tuple[int, int] | str, kdb.Region] = {}
     polygons = []
     global_bbox = [math.inf, math.inf, -math.inf, -math.inf]
     layer_bboxes = {}
@@ -415,22 +479,45 @@ def extract_geometry(
             info = layout.get_info(layer_index)
             index_to_gds[layer_index] = (info.layer, info.datatype)
 
-    # Build GDS tuple -> layer number mapping
-    gds_to_layernum = {}
-    for layer_data in stack.layers.values():
+    # GDS tuple -> polygon key of the stack levels drawn on a single GDS layer.
+    # A level whose layer is a boolean expression has no tuple of its own: its
+    # polygons come from the evaluated expression (same evaluation as the FDTD
+    # route), keyed by level name. The raw polygons of its leaf tuple still
+    # count for the layout bbox, which sets the domain size.
+    keys = polygon_keys(stack)
+    gds_to_key: dict[tuple[int, int], PolygonKey] = {}
+    boolean_tuples: set[tuple[int, int]] = set()
+    boolean_levels: dict[str, Any] = {}
+    for name, layer_data in stack.layers.items():
         gds_tuple = tuple(layer_data.gds_layer)
-        gds_to_layernum[gds_tuple] = gds_tuple[0]
+        if layer_data.derived_source is None:
+            gds_to_key[gds_tuple] = keys[name]
+        else:
+            boolean_tuples.add(gds_tuple)
+            boolean_levels[name] = layer_data.derived_source
 
-    # Convert polygons
+    # (key, symmetry-check key, kdb polygons, emitted to the mesher)
+    sources: list[tuple[PolygonKey | None, tuple[int, int] | str, list, bool]] = []
     for layer_index, polys in polygons_by_index.items():
         gds_tuple = index_to_gds.get(layer_index)
         if gds_tuple is None:
             continue
+        if gds_tuple in gds_to_key:
+            sources.append((gds_to_key[gds_tuple], gds_tuple, polys, True))
+        elif gds_tuple in boolean_tuples:
+            sources.append((None, gds_tuple, polys, False))
+    for name, level in boolean_levels.items():
+        polys = _boolean_level_polygons(component, level)
+        if decimate_tolerance is not None:
+            from gsim.common.polygon_utils import decimate
 
-        layernum = gds_to_layernum.get(gds_tuple)
-        if layernum is None:
-            continue
+            polys = decimate(
+                polys, relative_tolerance=decimate_tolerance, verbose=True, dbu=dbu
+            )
+        sources.append((keys[name], name, polys, True))
 
+    # Convert polygons
+    for layernum, region_key, polys, emitted in sources:
         for poly in polys:
             parsed = _parse_klayout_polygon(poly, dbu)
             if parsed is None:
@@ -443,10 +530,12 @@ def extract_geometry(
             global_bbox[1] = min(global_bbox[1], ymin)
             global_bbox[2] = max(global_bbox[2], xmax)
             global_bbox[3] = max(global_bbox[3], ymax)
+            if not emitted:
+                continue
 
             pieces = [parsed]
             if symmetry_plane is not None:
-                full_regions.setdefault(gds_tuple, kdb.Region()).insert(poly)
+                full_regions.setdefault(region_key, kdb.Region()).insert(poly)
                 pieces = [
                     p
                     for piece in clip_polygon(poly, symmetry_plane, dbu=dbu)
@@ -586,9 +675,9 @@ def _via_neighbour_conductors(
     return below, above
 
 
-def _polygons_by_gds_layer(polygons: list) -> dict[int, list[tuple]]:
-    """Group ``(layer, pts_x, pts_y, holes)`` polygons by GDS layer number."""
-    by_layer: dict[int, list[tuple]] = {}
+def _polygons_by_gds_layer(polygons: list) -> dict[PolygonKey, list[tuple]]:
+    """Group ``(key, pts_x, pts_y, holes)`` polygons by their polygon key."""
+    by_layer: dict[PolygonKey, list[tuple]] = {}
     for layernum, pts_x, pts_y, holes in polygons:
         by_layer.setdefault(layernum, []).append((pts_x, pts_y, holes))
     return by_layer
@@ -698,23 +787,27 @@ def _distance_keeps_vias_as_drawn(
 
 
 def _side_footprint(
-    polygons_by_gds: dict[int, list[tuple]], stack: LayerStack, names: list[str]
+    polygons_by_gds: dict[PolygonKey, list[tuple]],
+    stack: LayerStack,
+    names: list[str],
 ):
     """Union of the polygons of the stack layers *names* (empty when none)."""
     shapes = []
+    keys = polygon_keys(stack)
     for name in names:
-        polys = polygons_by_gds.get(stack.layers[name].gds_layer[0], [])
+        polys = polygons_by_gds.get(keys[name], [])
         shapes.extend(_via_shapes(polys))
     return unary_union(shapes) if shapes else ShapelyPolygon()
 
 
 def _via_landing_area(
-    polygons_by_gds: dict[int, list[tuple]], stack: LayerStack, via_name: str
+    polygons_by_gds: dict[PolygonKey, list[tuple]], stack: LayerStack, via_name: str
 ):
     """Overlap of the metal below and the metal above a via layer.
 
     Args:
-        polygons_by_gds: Polygons grouped by GDS layer number.
+        polygons_by_gds: Polygons grouped by polygon key (the GDS layer number
+            unless :func:`polygon_keys` says otherwise).
         stack: The layer stack.
         via_name: Name of the via layer.
 
@@ -970,13 +1063,14 @@ def _detect_shaped_dielectric_layers(
     Returns:
         Set of layer names that should be treated as shaped dielectrics.
     """
-    gds_layers_with_polys = {layernum for layernum, *_ in geometry.polygons}
+    keys_with_polys = {layernum for layernum, *_ in geometry.polygons}
+    keys = polygon_keys(stack)
 
     shaped: set[str] = set()
     for name, layer in stack.layers.items():
         if layer.layer_type != "dielectric":
             continue
-        if layer.gds_layer[0] not in gds_layers_with_polys:
+        if keys[name] not in keys_with_polys:
             continue
         if _is_covered_by_dielectric_box(layer, stack):
             continue
@@ -985,18 +1079,21 @@ def _detect_shaped_dielectric_layers(
     return shaped
 
 
-def get_layer_info(stack: LayerStack, gds_layer: int) -> dict | None:
-    """Get layer info from stack by GDS layer number.
+def get_layer_info(stack: LayerStack, gds_layer: PolygonKey) -> dict | None:
+    """Get layer info from stack by polygon key.
 
     Args:
         stack: LayerStack with layer definitions
-        gds_layer: GDS layer number
+        gds_layer: Polygon key as in ``GeometryData.polygons``: the GDS layer
+            number, unless :func:`polygon_keys` gives the level a
+            ``(layer, datatype)`` tuple or its name.
 
     Returns:
         Dict with layer info or None if not found
     """
+    keys = polygon_keys(stack)
     for name, layer in stack.layers.items():
-        if layer.gds_layer[0] == gds_layer:
+        if keys[name] == gds_layer:
             return {
                 "name": name,
                 "zmin": layer.zmin,
@@ -1008,8 +1105,8 @@ def get_layer_info(stack: LayerStack, gds_layer: int) -> dict | None:
     return None
 
 
-def get_layer_infos(stack: LayerStack, gds_layer: int) -> list[dict]:
-    """Get ALL layer infos from stack matching a GDS layer number.
+def get_layer_infos(stack: LayerStack, gds_layer: PolygonKey) -> list[dict]:
+    """Get ALL layer infos from stack matching a polygon key.
 
     A single GDS layer may back more than one stack ``LayerLevel`` (e.g. the
     IHP MIM capacitor: ``mim_diel`` dielectric + ``mim`` top-plate conductor
@@ -1018,14 +1115,17 @@ def get_layer_infos(stack: LayerStack, gds_layer: int) -> list[dict]:
 
     Args:
         stack: LayerStack with layer definitions
-        gds_layer: GDS layer number
+        gds_layer: Polygon key as in ``GeometryData.polygons``: the GDS layer
+            number, unless :func:`polygon_keys` gives the level a
+            ``(layer, datatype)`` tuple or its name.
 
     Returns:
         List of layer-info dicts (possibly empty).
     """
     infos = []
+    keys = polygon_keys(stack)
     for name, layer in stack.layers.items():
-        if layer.gds_layer[0] == gds_layer:
+        if keys[name] == gds_layer:
             infos.append(
                 {
                     "name": name,
@@ -1522,8 +1622,8 @@ def add_dielectrics(
     margin_x: float,
     margin_y: float | None = None,
     air_margin: float = 0.0,
-    airbox_margin_x: float | None = None,
-    airbox_margin_y: float | None = None,
+    airbox_margin_x: Margin | None = None,
+    airbox_margin_y: Margin | None = None,
     airbox_z_above: float | None = None,
     airbox_z_below: float | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -1544,9 +1644,11 @@ def add_dielectrics(
         margin_y: Y margin around design (um). Defaults to margin_x.
         air_margin: Legacy isotropic extra margin for the surrounding
             airbox (um). Used as a fallback for all airbox directions.
-        airbox_margin_x: Extra x-margin for the enclosing airbox (um).
+        airbox_margin_x: Extra x-margin for the enclosing airbox (um): a
+            number, or ``(low, high)`` for the -x and +x sides.
             Falls back to *air_margin* when None.
-        airbox_margin_y: Extra y-margin for the enclosing airbox (um).
+        airbox_margin_y: Extra y-margin for the enclosing airbox (um): a
+            number, or ``(low, high)`` for the -y and +y sides.
             Falls back to *air_margin* when None.
         airbox_z_above: Extra +z margin for the enclosing airbox (um).
             Falls back to *air_margin* when None.
@@ -1595,8 +1697,8 @@ def resolve_mesh_domain_bounds(
     margin_x: float,
     margin_y: float | None = None,
     air_margin: float = 0.0,
-    airbox_margin_x: float | None = None,
-    airbox_margin_y: float | None = None,
+    airbox_margin_x: Margin | None = None,
+    airbox_margin_y: Margin | None = None,
     airbox_z_above: float | None = None,
     airbox_z_below: float | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -1637,8 +1739,8 @@ def _resolve_full_domain_bounds(
     margin_x: float,
     margin_y: float | None,
     air_margin: float,
-    airbox_margin_x: float | None,
-    airbox_margin_y: float | None,
+    airbox_margin_x: Margin | None,
+    airbox_margin_y: Margin | None,
     airbox_z_above: float | None,
     airbox_z_below: float | None,
 ) -> tuple[float, float, float, float, float, float]:
@@ -1654,6 +1756,8 @@ def _resolve_full_domain_bounds(
         airbox_z_above = air_margin
     if airbox_z_below is None:
         airbox_z_below = air_margin
+    ax_low, ax_high = as_margin_pair(airbox_margin_x)
+    ay_low, ay_high = as_margin_pair(airbox_margin_y)
 
     xmin0, ymin0, xmax0, ymax0 = geometry.bbox
     xmin_air = xmin0 - margin_x
@@ -1664,8 +1768,10 @@ def _resolve_full_domain_bounds(
     use_airbox = any(
         m > 0.0
         for m in (
-            airbox_margin_x,
-            airbox_margin_y,
+            ax_low,
+            ax_high,
+            ay_low,
+            ay_high,
             airbox_z_above,
             airbox_z_below,
         )
@@ -1684,11 +1790,11 @@ def _resolve_full_domain_bounds(
 
     if use_airbox:
         return (
-            xmin_air - airbox_margin_x,
-            ymin_air - airbox_margin_y,
+            xmin_air - ax_low,
+            ymin_air - ay_low,
             z_min_all - airbox_z_below,
-            xmax_air + airbox_margin_x,
-            ymax_air + airbox_margin_y,
+            xmax_air + ax_high,
+            ymax_air + ay_high,
             z_max_all + airbox_z_above,
         )
 
@@ -2238,6 +2344,306 @@ def _check_port_extent(
     return cls
 
 
+WavePortFace = tuple[float, float, float, float, float, float]
+"""``(xmin, ymin, zmin, xmax, ymax, zmax)`` of a wave-port face in um."""
+
+UNBOUNDED_DOMAIN: WavePortFace = (
+    -math.inf,
+    -math.inf,
+    -math.inf,
+    math.inf,
+    math.inf,
+    math.inf,
+)
+"""Domain bounds for building wave-port faces before the margins are known: a
+``max_size`` port then spans the whole side, which is what it does in any
+domain."""
+
+WAVE_PORT_FACE_TOL_UM = 1e-6
+"""Two wave-port faces closer than this are in one plane, and an overlap has to
+be longer than this in both directions of the plane to count."""
+
+
+def wave_port_face(
+    port: PalacePort,
+    stack: LayerStack,
+    target_layer: Layer,
+    *,
+    domain_bbox: tuple[float, float, float, float] | None = None,
+    domain_bounds: WavePortFace | None = None,
+    symmetry_plane: SymmetryPlaneConfig | None = None,
+) -> tuple[WavePortFace, bool, bool]:
+    """Build the rectangle :func:`add_ports` meshes for one wave port.
+
+    This is the single place that sizes a wave-port face (z envelope, lateral
+    extent, ``max_size``, margins, symmetry-plane clipping), so validation and
+    meshing agree on what the face is.
+
+    Args:
+        port: The wave port.
+        stack: Layer stack.
+        target_layer: The stack layer of ``port.layer``.
+        domain_bbox: ``(xmin, ymin, xmax, ymax)`` of the domain; used by a
+            ``max_size`` port when ``domain_bounds`` is not given.
+        domain_bounds: ``(xmin, ymin, zmin, xmax, ymax, zmax)`` of the domain.
+        symmetry_plane: Symmetry plane the face is clipped to, or None.
+
+    Returns:
+        ``((xmin, ymin, zmin, xmax, ymax, zmax), is_y_axis, cut_by_plane)``:
+        the face in um, whether it lies across the y axis (a sheet of constant
+        y), and whether the symmetry plane cut it.
+
+    Raises:
+        ValueError: For a ``max_size`` port without domain bounds, or a face in
+            the removed half of the symmetry plane.
+    """
+    x, y = port.center
+    hw = port.width / 2
+    zmin = target_layer.zmin
+    zmax = target_layer.zmax
+
+    # Build a robust z-envelope for waveports. When synthetic
+    # dielectric boxes are disabled, stack.get_z_range() can miss
+    # patterned core levels; include layer extents as well.
+    layer_zmin, layer_zmax = stack.get_z_range()
+    if stack.layers:
+        zmin_layers = min(layer.zmin for layer in stack.layers.values())
+        zmax_layers = max(layer.zmax for layer in stack.layers.values())
+        layer_zmin = min(layer_zmin, zmin_layers)
+        layer_zmax = max(layer_zmax, zmax_layers)
+
+    if port.max_size and domain_bounds is not None:
+        # Fill the full 3D simulation domain.
+        _, _, zmin, _, _, zmax = domain_bounds
+    elif port.max_size:
+        # Backward-compatible fallback when 3D bounds are unavailable.
+        zmin = layer_zmin
+        zmax = layer_zmax
+    else:
+        zmin = zmin - port.z_margin
+        zmax = zmax + port.z_margin
+        zmin = max(zmin, layer_zmin)
+        zmax = min(zmax, layer_zmax)
+        # Stack layers can reach past the meshed domain; a port
+        # face outside it has no volume to attach to.
+        if domain_bounds is not None:
+            zmin = max(zmin, domain_bounds[2])
+            zmax = min(zmax, domain_bounds[5])
+
+    # Guard against inverted/degenerate z extents.
+    if zmax <= zmin:
+        z_center = target_layer.zmin + 0.5 * target_layer.thickness
+        z_half = max(port.z_margin, 0.01)
+        zmin = z_center - z_half
+        zmax = z_center + z_half
+
+    angle = port.orientation % 360
+    is_y_axis = 45 <= angle < 135 or 225 <= angle < 315
+
+    if port.max_size:
+        if domain_bounds is not None:
+            dom_xmin, dom_ymin, _, dom_xmax, dom_ymax, _ = domain_bounds
+        elif domain_bbox is not None:
+            dom_xmin, dom_ymin, dom_xmax, dom_ymax = domain_bbox
+        else:
+            raise ValueError(
+                f"Port '{port.name}' has max_size=True but "
+                "domain bounds were not provided to add_ports()"
+            )
+        if is_y_axis:
+            xmin = dom_xmin
+            xmax = dom_xmax
+            ymin = y
+            ymax = y
+        else:
+            xmin = x
+            xmax = x
+            ymin = dom_ymin
+            ymax = dom_ymax
+    elif is_y_axis:
+        xmin = x - hw - port.lateral_margin
+        xmax = x + hw + port.lateral_margin
+        ymin = y
+        ymax = y
+    else:
+        xmin = x
+        xmax = x
+        ymin = y - hw - port.lateral_margin
+        ymax = y + hw + port.lateral_margin
+
+    cut_by_plane = False
+    if symmetry_plane is not None:
+        cls = _check_port_extent(
+            port,
+            symmetry_plane,
+            (xmin, xmax),
+            (ymin, ymax),
+            allow_clip=True,
+        )
+        cut_by_plane = cls == "straddles"
+        xmin, ymin, xmax, ymax = clamp_xy_bounds(
+            (xmin, ymin, xmax, ymax), symmetry_plane
+        )
+
+    return (xmin, ymin, zmin, xmax, ymax, zmax), is_y_axis, cut_by_plane
+
+
+def _flat_axis(face: WavePortFace, tol: float) -> int | None:
+    """0 for a sheet of constant x, 1 for constant y, None for anything else."""
+    dx = face[3] - face[0]
+    dy = face[4] - face[1]
+    if dx <= tol < dy:
+        return 0
+    if dy <= tol < dx:
+        return 1
+    return None
+
+
+def wave_port_faces_overlap(
+    first: WavePortFace,
+    second: WavePortFace,
+    tol: float = WAVE_PORT_FACE_TOL_UM,
+) -> bool:
+    """Whether two wave-port faces share area.
+
+    Faces are vertical sheets. They overlap when they lie in one plane and
+    overlap by more than ``tol`` both along the plane and in z. Faces that only
+    touch along an edge, or that cross in perpendicular planes, do not overlap.
+    """
+    axis = _flat_axis(first, tol)
+    if axis is None or axis != _flat_axis(second, tol):
+        return False
+    if abs(first[axis] - second[axis]) > tol:
+        return False
+    along = 1 - axis  # the other horizontal axis: y for a sheet of constant x
+    for low, high in ((along, along + 3), (2, 5)):
+        if min(first[high], second[high]) - max(first[low], second[low]) <= tol:
+            return False
+    return True
+
+
+def overlapping_wave_ports(
+    ports: Iterable[PalacePort],
+    stack: LayerStack,
+    *,
+    domain_bbox: tuple[float, float, float, float] | None = None,
+    domain_bounds: WavePortFace | None = None,
+    symmetry_plane: SymmetryPlaneConfig | None = None,
+) -> list[tuple[str, str]]:
+    """Return the pairs of wave ports whose generated faces overlap.
+
+    Each wave port gets the face :func:`add_ports` would mesh for it. Where
+    two faces overlap, the boolean pass merges them into one surface, one of
+    the two ports ends up without a surface and ``write_config()`` emits no
+    ``WavePort`` entry for it.
+
+    Args:
+        ports: The ports of the simulation; only single-element wave ports on
+            a layer of the stack are looked at, as in :func:`add_ports`.
+        stack: Layer stack.
+        domain_bbox: See :func:`wave_port_face`.
+        domain_bounds: See :func:`wave_port_face`; ``UNBOUNDED_DOMAIN`` when
+            the domain is not known yet.
+        symmetry_plane: See :func:`wave_port_face`.
+
+    Returns:
+        ``(name, name)`` pairs in port order.
+    """
+    faces: list[tuple[str, WavePortFace]] = []
+    for port in ports:
+        if port.port_type != PortType.WAVEPORT or port.multi_element:
+            continue
+        target_layer = stack.layers.get(port.layer) if port.layer else None
+        if target_layer is None:
+            continue
+        face, _, _ = wave_port_face(
+            port,
+            stack,
+            target_layer,
+            domain_bbox=domain_bbox,
+            domain_bounds=domain_bounds,
+            symmetry_plane=symmetry_plane,
+        )
+        faces.append((port.name, face))
+    return [
+        (first_name, second_name)
+        for (first_name, first), (second_name, second) in itertools.combinations(
+            faces, 2
+        )
+        if wave_port_faces_overlap(first, second)
+    ]
+
+
+def wave_port_overlap_message(first: str, second: str) -> str:
+    """The error text for two wave ports with overlapping faces."""
+    return (
+        f"Wave ports {first!r} and {second!r} generate overlapping faces (a "
+        "max_size port spans the whole domain side, and margins widen a face). "
+        "Palace needs a separate surface per wave port; with overlapping faces "
+        "meshing leaves one port without a surface and writes no WavePort entry "
+        "for it. Move the ports apart or drop max_size / lateral_margin / "
+        "z_margin so the faces do not overlap; to follow several modes on one "
+        "face use add_multimode_wave_port()."
+    )
+
+
+def same_surface_pairs(
+    ports: Iterable[PalacePort],
+    stack: LayerStack,
+) -> list[tuple[str, str]]:
+    """Return the pairs of wave ports that would share one surface.
+
+    :func:`same_face_pairs` looks at the centre and the orientation only. Two
+    ports there on layers that do not overlap in z still get two rectangles
+    (see :func:`wave_port_face`, which sizes the z extent from the layer, the
+    margins and ``max_size``), so they are two surfaces and not a conflict.
+
+    The candidates from the face rule lie in one plane around one centre, so
+    their rectangles differ in their z extent; a candidate is dropped when the
+    two z extents overlap by no more than ``WAVE_PORT_FACE_TOL_UM``, which is
+    the z test of :func:`wave_port_faces_overlap`. The faces are built with an
+    unbounded domain, as :func:`overlapping_wave_ports` is used before the
+    margins of the domain are known. A candidate the mesher cannot size (a
+    multi-element port, or a layer that is not in the stack) is kept, so the
+    face rule alone decides for it.
+
+    Args:
+        ports: The ports of the simulation; only wave ports are looked at.
+        stack: Layer stack.
+
+    Returns:
+        ``(name, name)`` pairs in port order.
+    """
+    wave = [port for port in ports if port.port_type == PortType.WAVEPORT]
+    candidates = same_face_pairs(
+        (
+            port.name,
+            (float(port.center[0]), float(port.center[1])),
+            float(port.orientation or 0.0),
+        )
+        for port in wave
+    )
+    if not candidates:
+        return []
+    z_extent: dict[str, tuple[float, float]] = {}
+    for port in wave:
+        target_layer = stack.layers.get(port.layer) if port.layer else None
+        if port.multi_element or target_layer is None:
+            continue
+        face, _, _ = wave_port_face(
+            port, stack, target_layer, domain_bounds=UNBOUNDED_DOMAIN
+        )
+        z_extent[port.name] = (face[2], face[5])
+
+    def separate(first: str, second: str) -> bool:
+        if first not in z_extent or second not in z_extent:
+            return False
+        (low_a, high_a), (low_b, high_b) = z_extent[first], z_extent[second]
+        return min(high_a, high_b) - max(low_a, low_b) <= WAVE_PORT_FACE_TOL_UM
+
+    return [pair for pair in candidates if not separate(*pair)]
+
+
 def add_ports(
     kernel,
     ports: list[PalacePort],
@@ -2270,6 +2676,19 @@ def add_ports(
     port_tags = {}  # "P{num}" -> [surface_tag(s)]
     port_info = []
     port_num = 1
+
+    if overlaps := overlapping_wave_ports(
+        ports,
+        stack,
+        domain_bbox=domain_bbox,
+        domain_bounds=domain_bounds,
+        symmetry_plane=symmetry_plane,
+    ):
+        raise ValueError(
+            "\n".join(
+                wave_port_overlap_message(first, second) for first, second in overlaps
+            )
+        )
 
     for port in ports:
         if port.multi_element:
@@ -2392,12 +2811,17 @@ def add_ports(
                 kernel, xmin, ymin, port.zmin, xmax, ymax, port.zmax
             )
             port_tags[f"P{port_num}"] = [surface]
+            # A current source has no reference impedance.
+            identity: dict[str, Any] = (
+                {"type": "surface_current"}
+                if port.port_type == PortType.SURFACE_CURRENT
+                else {"Z0": port.impedance, "type": "lumped"}
+            )
             port_info.append(
                 {
                     "portnumber": port_num,
                     "name": port.name,
-                    "Z0": port.impedance,
-                    "type": "lumped",
+                    **identity,
                     "direction": port.direction.upper(),
                     "length": port.width,
                     "width": port.zmax - port.zmin,
@@ -2517,88 +2941,16 @@ def add_ports(
                     }
                 )
             else:
-                # Build a robust z-envelope for waveports. When synthetic
-                # dielectric boxes are disabled, stack.get_z_range() can miss
-                # patterned core levels; include layer extents as well.
-                layer_zmin, layer_zmax = stack.get_z_range()
-                if stack.layers:
-                    zmin_layers = min(layer.zmin for layer in stack.layers.values())
-                    zmax_layers = max(layer.zmax for layer in stack.layers.values())
-                    layer_zmin = min(layer_zmin, zmin_layers)
-                    layer_zmax = max(layer_zmax, zmax_layers)
-
-                if port.max_size and domain_bounds is not None:
-                    # Fill the full 3D simulation domain.
-                    _, _, zmin, _, _, zmax = domain_bounds
-                elif port.max_size:
-                    # Backward-compatible fallback when 3D bounds are unavailable.
-                    zmin = layer_zmin
-                    zmax = layer_zmax
-                else:
-                    zmin = zmin - port.z_margin
-                    zmax = zmax + port.z_margin
-                    zmin = max(zmin, layer_zmin)
-                    zmax = min(zmax, layer_zmax)
-                    # Stack layers can reach past the meshed domain; a port
-                    # face outside it has no volume to attach to.
-                    if domain_bounds is not None:
-                        zmin = max(zmin, domain_bounds[2])
-                        zmax = min(zmax, domain_bounds[5])
-
-                # Guard against inverted/degenerate z extents.
-                if zmax <= zmin:
-                    z_center = target_layer.zmin + 0.5 * target_layer.thickness
-                    z_half = max(port.z_margin, 0.01)
-                    zmin = z_center - z_half
-                    zmax = z_center + z_half
-
-                angle = port.orientation % 360
-                is_y_axis = 45 <= angle < 135 or 225 <= angle < 315
-
-                if port.max_size:
-                    if domain_bounds is not None:
-                        dom_xmin, dom_ymin, _, dom_xmax, dom_ymax, _ = domain_bounds
-                    elif domain_bbox is not None:
-                        dom_xmin, dom_ymin, dom_xmax, dom_ymax = domain_bbox
-                    else:
-                        raise ValueError(
-                            f"Port '{port.name}' has max_size=True but "
-                            "domain bounds were not provided to add_ports()"
-                        )
-                    if is_y_axis:
-                        xmin = dom_xmin
-                        xmax = dom_xmax
-                        ymin = y
-                        ymax = y
-                    else:
-                        xmin = x
-                        xmax = x
-                        ymin = dom_ymin
-                        ymax = dom_ymax
-                elif is_y_axis:
-                    xmin = x - hw - port.lateral_margin
-                    xmax = x + hw + port.lateral_margin
-                    ymin = y
-                    ymax = y
-                else:
-                    xmin = x
-                    xmax = x
-                    ymin = y - hw - port.lateral_margin
-                    ymax = y + hw + port.lateral_margin
-
-                cut_by_plane = False
-                if symmetry_plane is not None:
-                    cls = _check_port_extent(
+                (xmin, ymin, zmin, xmax, ymax, zmax), is_y_axis, cut_by_plane = (
+                    wave_port_face(
                         port,
-                        symmetry_plane,
-                        (xmin, xmax),
-                        (ymin, ymax),
-                        allow_clip=True,
+                        stack,
+                        target_layer,
+                        domain_bbox=domain_bbox,
+                        domain_bounds=domain_bounds,
+                        symmetry_plane=symmetry_plane,
                     )
-                    cut_by_plane = cls == "straddles"
-                    xmin, ymin, xmax, ymax = clamp_xy_bounds(
-                        (xmin, ymin, xmax, ymax), symmetry_plane
-                    )
+                )
                 surfacetag = gmsh_utils.create_port_rectangle(
                     kernel, xmin, ymin, zmin, xmax, ymax, zmax
                 )
@@ -2629,7 +2981,9 @@ def add_ports(
 
 
 __all__ = [
+    "UNBOUNDED_DOMAIN",
     "GeometryData",
+    "WavePortFace",
     "add_dielectrics",
     "add_metals",
     "add_pec_blocks",
@@ -2639,4 +2993,10 @@ __all__ = [
     "extract_pec_polygons",
     "get_layer_info",
     "get_layer_infos",
+    "overlapping_wave_ports",
+    "polygon_keys",
+    "same_surface_pairs",
+    "wave_port_face",
+    "wave_port_faces_overlap",
+    "wave_port_overlap_message",
 ]

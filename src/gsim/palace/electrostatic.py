@@ -25,7 +25,7 @@ from gsim.palace.models import (
 from gsim.palace.models.solver import warn_legacy_solver_setting
 
 if TYPE_CHECKING:
-    from gsim.palace.mesh.nets import Nets
+    from gsim.palace.results import PalaceTextResults
     from gsim.palace.terminals import ResolvedTerminal
 
 logger = logging.getLogger(__name__)
@@ -112,13 +112,29 @@ class ElectrostaticSim(_PalaceSimBase):
 
         Conductors must be sheets or meshed with ``planar_conductors=True``.
         Vias are not supported. The slice has the connectivity of the full
-        layout, so a net can have multiple separate conductor segments.
-        Capacitances represent 1 um of line. Divide by 1e-6 to obtain F/m.
+        layout, so a net can have multiple separate conductor segments and
+        stay one terminal. A conductor in no terminal follows
+        :meth:`set_unassigned_conductors`.
+        Capacitances represent 1 um of line (F for 1 um). Divide by 1e-6 to
+        obtain F/m.
+
+        Superconducting layers, symmetry planes, periodic axes, PEC blocks,
+        ``mesh_grading`` and ``reuse_mesh`` raise a ``ValueError``, when the
+        section is meshed or its config is written. The resource estimate has
+        no fit for electrostatics and is unavailable.
 
         Args:
             plane: Transverse plane as ``"x=<value>"`` or ``"y=<value>"``, in um.
             window: Optional transverse extent in um.
             window_z: Optional vertical extent in um.
+
+        Raises:
+            ValueError: If the plane is not an x or y plane.
+
+        Example:
+            >>> sim.set_cross_section("x=2", window=(-20, 20), window_z=(-5, 10))
+            >>> sim.mesh(planar_conductors=True, refined_mesh_size=0.4)
+            >>> farad_per_m = sim.load_capacitance(sim.run()).between("A", "B") / 1e-6
         """
         config = (
             plane
@@ -134,6 +150,19 @@ class ElectrostaticSim(_PalaceSimBase):
             window_z=window_z if window_z is not None else config.window_z,
         )
         self.cross_section = section
+
+    def _config_options(self) -> dict[str, Any]:
+        """The cross-section axis the config generator reads for a 2D section.
+
+        Returns:
+            ``cross_section_axis`` for the keyword arguments of the config
+            generator, ``None`` for a 3D simulation.
+        """
+        return {
+            "cross_section_axis": (
+                self.cross_section.axis if self.cross_section is not None else None
+            )
+        }
 
     def add_terminal(
         self,
@@ -292,39 +321,6 @@ class ElectrostaticSim(_PalaceSimBase):
         )
         return resolved
 
-    def nets(self) -> Nets:
-        """Find the electrically connected conductor shapes of the geometry.
-
-        Metal that touches on one layer, and metal on different layers that a
-        via joins, is one net; disconnected electrodes stay separate even when
-        they share a layer. Electrical ports name the nets they sit on.
-
-        Terminals select nets by these names: ``add_terminal(name, net=...)``
-        takes the name above or the name of one of its ports. A terminal given
-        only ``layer=`` still takes every shape on its layer when no terminal
-        uses nets, so two disconnected electrodes on one layer are then a single
-        terminal. This shows how many electrodes each layer holds.
-
-        Returns:
-            The nets, in the order their first shape appears in the layout.
-
-        Raises:
-            ValueError: If no geometry has been set.
-
-        Example:
-            >>> print(sim.nets())
-        """
-        from gsim.palace.mesh.geometry import extract_geometry
-        from gsim.palace.mesh.nets import extract_nets
-
-        component = self.component
-        if component is None:
-            msg = "No component set. Call set_geometry(component) first."
-            raise ValueError(msg)
-        stack = self._resolve_stack()
-        ports = [port for port in component.ports if port.port_type == "electrical"]
-        return extract_nets(extract_geometry(component, stack), stack, ports)
-
     def resolve_terminals(self) -> list[ResolvedTerminal]:
         """Show which nets each terminal drives, without meshing.
 
@@ -412,7 +408,7 @@ class ElectrostaticSim(_PalaceSimBase):
 
     def load_capacitance(
         self,
-        results: dict[str, Path] | str | Path,
+        results: dict[str, Path] | PalaceTextResults | str | Path,
         *,
         eliminate_floating: bool = True,
     ) -> CapacitanceMatrices:
@@ -428,8 +424,9 @@ class ElectrostaticSim(_PalaceSimBase):
         :meth:`~gsim.palace.capacitance.CapacitanceMatrices.eliminate`).
 
         Args:
-            results: The results dict that ``run()`` returns, or the output
-                directory of the simulation.
+            results: The results dict that ``run()`` returns, the
+                ``PalaceTextResults`` that ``run_local()`` returns, or the
+                output directory of the simulation.
             eliminate_floating: Remove the floating terminals from the
                 matrices. Pass False to see every solved terminal.
 

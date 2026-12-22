@@ -14,6 +14,29 @@ saved configurations, generated solver inputs, and published notebooks are user-
 - Add regression tests for consequential fixes. Assert public results or generated artifacts, including relevant
   boundary and failure cases.
 
+## Writing tests
+
+Follow the testing guidance from Software Engineering at Google for new and existing tests.
+[Testing Overview](https://abseil.io/resources/swe-book/html/ch11.html),
+[Unit Testing](https://abseil.io/resources/swe-book/html/ch12.html), and
+[Test Doubles](https://abseil.io/resources/swe-book/html/ch13.html).
+
+- Name the behavior the test protects. Exercise a public entry point and assert a result, documented error, or solver
+  artifact that would change if that behavior broke. Choose input cases that exercise distinct behaviors and boundaries.
+- Use the smallest fixture that can expose the regression. Test configuration and result math with known inputs. Use a
+  small real mesh to verify topology, tags, or geometry. Use a minimal real solve to verify physics against an analytic
+  result or an independent reference, with a tolerance justified by the numerical method.
+- Keep tests deterministic and independent. Use real local dependencies where practical. Fake external services and
+  other boundaries when the test concerns the behavior on this side of the boundary. Share expensive read-only artifacts
+  when cases need the same setup, and isolate mutable state in each test.
+- Consolidate repeated setup and remove tests whose assertions are already covered by the same behavior and conditions.
+  Keep assertions that protect distinct defaults, compatibility paths, error cases, and solver inputs. Check pytest
+  durations when a fixture creates meshes, runs solves, or launches subprocesses.
+
+## Merging pull requests
+
+When asked to merge a pull request, interpret that as: do not check or wait for CI, resolve any conflicts, then merge.
+
 ## Public repository content
 
 - Treat code, documentation, notebooks, test data, issues, PR descriptions, and review comments as public.
@@ -31,13 +54,15 @@ saved configurations, generated solver inputs, and published notebooks are user-
   and target release.
 - Introduce the replacement before removing the old API. Keep the old path working with a `DeprecationWarning`, and test
   both paths during the transition. Warn in a released version before changing a default.
-- Normally retain a deprecated public API for at least two feature releases and roughly 12 months after the first
+- Normally retain a deprecated public API for at least two feature releases and roughly 3 months after the first
   released warning. Remove it only in a release designated for incompatible changes: a feature release before 1.0, or a
   major release after 1.0. Do not make intentional breaks in patch releases.
 - Announce deprecations and removals in release notes and update documentation and examples. Retain a safe, inexpensive
   compatibility alias longer when it imposes little maintenance cost.
 - If removal is not planned, describe the API as discouraged or soft deprecated without issuing a removal warning.
   Serious correctness or safety problems may justify a shorter transition when the change and migration are documented.
+  An owner-approved change that materially improves usability of customer-facing APIs or documentation may also use a
+  shorter transition, with the rationale, migration steps, and target release documented.
 
 ## Code Review Rules
 

@@ -20,6 +20,7 @@ import builtins
 import csv
 import json
 import logging
+import math
 import re
 import warnings
 from pathlib import Path
@@ -28,12 +29,109 @@ from typing import TYPE_CHECKING, Literal, TypedDict, overload
 import matplotlib.pyplot as plt
 import numpy as np
 
+from gsim.palace._mode_impedance import complex_mode_impedance, parse_mode_impedances
+from gsim.palace._validation_log import clean_lines, solver_checks
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
+
+
+# PCG prints ``N KSP residual norm ||r||_B = value``; GMRES prints the value
+# directly after ``N (restart R) KSP residual norm``.
+_RESIDUAL = re.compile(
+    r"^(\d+)(?:\s+\(restart \d+\))? KSP residual norm (?:\|\|r\|\|_B = )?(\S+)",
+    flags=re.MULTILINE,
+)
+
+
+class StaticSolverMetrics(TypedDict):
+    """Observed linear-solver metrics for one indexed static excitation."""
+
+    index: int
+    initial_residual: float
+    final_residual: float
+    relative_residual: float
+    iterations: int
+
+
+def load_static_solver_metrics(log: str) -> list[StaticSolverMetrics]:
+    """Read electrostatic field solves from a verbose Palace log.
+
+    The final/initial KSP residual ratio is relative to the right-hand side only
+    when the solve starts from zero. Auxiliary error-estimator solves are excluded.
+    No residual tolerance or mesh-accuracy criterion is assumed. Palace prints the
+    per-iteration residuals only when ``Problem.Verbose`` is at least 2; gsim writes
+    3, so a log from a generated config contains them.
+
+    Magnetostatic excitations have no error-estimator marker, so their residuals
+    cannot be separated from the estimator solve and are rejected rather than
+    silently skipped.
+
+    Args:
+        log: Complete verbose log containing indexed static excitations.
+
+    Returns:
+        Metrics in log order, including repeated indices.
+
+    Raises:
+        ValueError: An indexed field solve is incomplete, failed, ambiguous, or
+            lacks finite residuals with a positive initial norm. A solve that
+            converges at iteration 0 has no initial-to-final pair and is
+            rejected. A log without any indexed electrostatic excitation is
+            rejected, so a wrong or truncated log cannot pass as converged.
+            Magnetostatic excitations are reported as unsupported.
+    """
+    lines = clean_lines(log)
+    if any(
+        re.match(r"It \d+/\d+:\s+(?:Current|FluxLoop) Index\s*=", line)
+        for line in lines
+    ):
+        raise ValueError("Magnetostatic static solves are not supported")
+    blocks = re.split(
+        "^It \\d+/\\d+:\\s+Index\\s*=\\s*(\\d+)[^\\n]*\\n",
+        "\n".join(lines) + "\n",
+        flags=re.MULTILINE,
+    )
+    if len(blocks) < 3:
+        raise ValueError(
+            "No indexed electrostatic solve ('It n/N: Index = ...') in the log"
+        )
+    metrics = []
+    for index, block in zip(blocks[1::2], blocks[2::2], strict=True):
+        field_log = block.split("Updating solution error estimates")[0]
+        core, _ = solver_checks(clean_lines(field_log), estimator_disabled=False)
+        residuals = [
+            (int(iteration), float(value))
+            for iteration, value in re.findall(_RESIDUAL, field_log)
+        ]
+        iterations = re.findall("solver converged in (\\d+) iterations?\\b", field_log)
+        if (
+            core.status != "passed"
+            or len(iterations) != 1
+            or len(residuals) < 2
+            or residuals[0][0] != 0
+            or residuals[-1][0] != int(iterations[0])
+            or (not all(math.isfinite(value) and value >= 0 for _, value in residuals))
+            or (residuals[0][1] <= 0)
+        ):
+            raise ValueError(f"Missing static solver convergence at index {index}")
+        relative = residuals[-1][1] / residuals[0][1]
+        if not math.isfinite(relative):
+            raise ValueError(f"Nonfinite residual ratio at index {index}")
+        metrics.append(
+            StaticSolverMetrics(
+                index=int(index),
+                initial_residual=residuals[0][1],
+                final_residual=residuals[-1][1],
+                relative_residual=relative,
+                iterations=int(iterations[0]),
+            )
+        )
+    return metrics
 
 
 class ModeMetrics(TypedDict):
@@ -44,7 +142,6 @@ class ModeMetrics(TypedDict):
     eta_eff: complex
 
 
-_MODE_Z_COL_RE = re.compile(r"^(Z_PV|Z_VI|L_PV|C_PV|L_VI|C_VI)\[(\d+)\]")
 _MODE_V_RE_COL_RE = re.compile(r"^Re\{V\[(\d+)\]\}")
 _MODE_V_IM_COL_RE = re.compile(r"^Im\{V\[(\d+)\]\}")
 
@@ -156,33 +253,10 @@ class PalaceTextResults:
     def _parse_mode_impedance(self) -> dict[int, dict[int, dict[str, float]]]:
         """Parse ``mode-Z.csv`` into ``{index: {mode: metrics}}``.
 
-        Palace writes one row per mode with columns such as
-        ``Z_PV[1] (Ohm)``, ``Z_VI[1] (Ohm)``, ``L_PV[1] (H/m)`` and
-        ``C_PV[1] (F/m)`` for each postprocessing impedance index.
+        Both legacy scalar impedances and newer Re/Im columns are supported.
+        New complex columns retain scalar aliases for their real parts.
         """
-        rows = self.csv_tables.get("mode-Z.csv", [])
-        result: dict[int, dict[int, dict[str, float]]] = {}
-
-        for idx, raw_row in enumerate(rows, start=1):
-            row = {
-                str(k).strip(): str(v).strip()
-                for k, v in raw_row.items()
-                if k is not None
-            }
-            mode_id_raw = self._to_float(row.get("m"))
-            mode_id = int(mode_id_raw) if np.isfinite(mode_id_raw) else idx
-
-            for column, raw_value in row.items():
-                match = _MODE_Z_COL_RE.match(column)
-                if match is None:
-                    continue
-                quantity, index = match.group(1), int(match.group(2))
-                value = self._to_float(raw_value)
-                if not np.isfinite(value):
-                    continue
-                result.setdefault(index, {}).setdefault(mode_id, {})[quantity] = value
-
-        return result
+        return parse_mode_impedances(self.csv_tables.get("mode-Z.csv", []))
 
     def _parse_mode_voltages(self) -> dict[int, dict[int, complex]]:
         """Parse ``mode-V.csv`` into ``{index: {mode: complex voltage}}``."""
@@ -229,9 +303,34 @@ class PalaceTextResults:
                 ``"L_VI"``, ``"C_VI"``.
 
         Returns:
-            The value, or ``None`` when unavailable.
+            The scalar value, or ``None`` when unavailable. For newer complex
+            impedance columns, returns the real part; use
+            :meth:`complex_characteristic_impedance` to retain the imaginary part.
         """
         return self.mode_impedance.get(index, {}).get(mode, {}).get(quantity)
+
+    def complex_characteristic_impedance(
+        self,
+        *,
+        index: int = 1,
+        mode: int = 1,
+        quantity: Literal["Z_PV", "Z_VI"] = "Z_PV",
+    ) -> complex | None:
+        """Return a complex boundary-mode impedance from ``mode-Z.csv``.
+
+        Args:
+            index: Postprocessing impedance path index.
+            mode: Mode number (the ``m`` column).
+            quantity: ``"Z_PV"`` for power-voltage or ``"Z_VI"`` for voltage-current
+                impedance, in ohms, as reported by Palace.
+
+        Returns:
+            The complex value when both components are finite, or ``None`` for
+            missing or incomplete values. Legacy scalar columns return a complex
+            number with zero imaginary part; their missing phase is not recovered.
+        """
+        metrics = self.mode_impedance.get(index, {}).get(mode, {})
+        return complex_mode_impedance(metrics, quantity)
 
     def mode_voltage(self, *, index: int = 1, mode: int = 1) -> complex | None:
         """Return the complex mode voltage from ``mode-V.csv``."""
@@ -988,18 +1087,18 @@ def load_text_results(source: str | Path | dict) -> PalaceTextResults:
     for name, path in sorted(parseable.items()):
         suffix = path.suffix.lower()
         if suffix == ".csv":
-            with path.open(newline="") as f:
+            with path.open(newline="", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 rows = [{k or "": v or "" for k, v in row.items()} for row in reader]
             csv_tables[name] = rows
             continue
 
         if suffix == ".json":
-            with path.open() as f:
+            with path.open(encoding="utf-8") as f:
                 json_data[name] = json.load(f)
             continue
 
-        with path.open(errors="replace") as f:
+        with path.open(encoding="utf-8", errors="replace") as f:
             text_data[name] = [line.rstrip("\n") for line in f]
 
     return PalaceTextResults(

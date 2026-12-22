@@ -4,6 +4,7 @@ This module contains Pydantic models for port definitions:
 - PortConfig: Single-element lumped port configuration
 - CPWPortConfig: Coplanar waveguide (two-element) port configuration
 - TerminalConfig: Terminal for electrostatic simulations
+- CurrentSourceConfig: Current source for magnetostatic simulations
 - WavePortConfig: Wave port (domain boundary with mode solving)
 """
 
@@ -14,6 +15,8 @@ import warnings
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from gsim.palace.ports.modes import check_wave_port_modes
 
 if TYPE_CHECKING:
     from shapely import Polygon
@@ -240,6 +243,40 @@ class TerminalConfig(BaseModel):
         return Polygon(self.region)
 
 
+class CurrentSourceConfig(BaseModel):
+    """A current source between two ports on one conductor (magnetostatics).
+
+    gsim bridges the gap between the two port faces with a vertical sheet
+    through the thickness of the conductor layer. A unit current enters the
+    conductor at ``plus_port`` and leaves it at ``minus_port`` (passive sign
+    convention); the drawn metal that joins the two ports is the return path.
+
+    Attributes:
+        name: Source name; it labels the row of the inductance matrix.
+        plus_port: Name of the component port where the current enters.
+        minus_port: Name of the component port where the current leaves.
+        layer: Conductor layer of the sheet; ``None`` infers it from the GDS
+            layer of the ports.
+    """
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    name: str
+    plus_port: str
+    minus_port: str
+    layer: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_ports(self) -> Self:
+        """Check that the source names two different ports."""
+        if self.plus_port == self.minus_port:
+            raise ValueError(
+                f"Current source '{self.name}': plus_port and minus_port are "
+                f"both {self.plus_port!r}; a source needs two different ports"
+            )
+        return self
+
+
 class ImpedanceBoundaryConfig(BaseModel):
     """Configuration for an Impedance boundary on a dielectric-dielectric interface.
 
@@ -321,6 +358,25 @@ class WavePortConfig(BaseModel):
             its own default (max(2 x Mode, Mode + 15)).
         eigensolver_verbose: Palace Verbose level for this port's mode
             solve. None uses Palace's own default.
+        eigensolver_max_its: Palace MaxIts (GMRES iteration limit of the
+            linear solve inside the eigenvalue iteration) for this port's
+            mode solve. None uses Palace's own default (45).
+        eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+            this port's mode solve: True factorizes the complex system
+            exactly, False uses a real-valued approximation. None inherits
+            the simulation's linear-solver setting. Needs Palace v0.19 or
+            later.
+        modes: Palace mode numbers followed on this port's face, for a
+            multimode wave port. Empty (the default) is an ordinary wave
+            port that follows ``mode`` only.
+        active_mode: With ``modes``, the mode whose entry terminates the
+            face; it must be in ``modes`` and equal to ``mode``. The other
+            modes are observation-only entries (``"Active": false``).
+        excite_modes: ``"active"`` excites only the active entry, ``"all"``
+            every entry of the port.
+        pilot_paths: Optional ``{mode: points}``: an open polyline of
+            ``(x, y, z)`` points in um from the signal to the reference
+            conductor, written as that entry's ``VoltagePath``.
     """
 
     model_config = ConfigDict(validate_assignment=True)
@@ -363,6 +419,60 @@ class WavePortConfig(BaseModel):
         ge=0,
         description="Palace Verbose level for this port's mode solve",
     )
+    eigensolver_max_its: int | None = Field(
+        default=None,
+        gt=0,
+        description="Palace MaxIts for this port's mode solve",
+    )
+    eigensolver_complex_coarse_solve: bool | None = Field(
+        default=None,
+        description="Palace ComplexCoarseSolve for this port's mode solve",
+    )
+    modes: tuple[int, ...] = Field(
+        default=(),
+        description=(
+            "Palace mode numbers followed on this port's face (multimode port)"
+        ),
+    )
+    active_mode: int | None = Field(
+        default=None,
+        ge=1,
+        description="Mode whose entry terminates the face (multimode port)",
+    )
+    excite_modes: Literal["active", "all"] = Field(
+        default="active",
+        description="Excite only the active entry or every entry of the port",
+    )
+    pilot_paths: dict[int, list[list[float]]] | None = Field(
+        default=None,
+        description=(
+            "Per-mode VoltagePath: (x, y, z) points in um from the signal to "
+            "the reference conductor"
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _active_mode_sets_mode(cls, data: Any) -> Any:
+        """Let ``active_mode`` stand in for ``mode`` when only it is given."""
+        if (
+            isinstance(data, dict)
+            and data.get("active_mode") is not None
+            and "mode" not in data
+        ):
+            return {**data, "mode": data["active_mode"]}
+        return data
+
+    @model_validator(mode="after")
+    def _validate_modes(self) -> Self:
+        """Check the mode list, the active mode and the pilot paths."""
+        check_wave_port_modes(
+            mode=self.mode,
+            modes=self.modes,
+            active_mode=self.active_mode,
+            pilot_paths=self.pilot_paths,
+        )
+        return self
 
 
 class TwoTerminalPortConfig(BaseModel):

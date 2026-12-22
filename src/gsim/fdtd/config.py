@@ -9,7 +9,15 @@ from typing import Literal, Self
 
 import numpy as np
 from pdk_schema import Sellmeier
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from gsim.common.materials import (
     MaterialResolutionError,
@@ -17,6 +25,8 @@ from gsim.common.materials import (
     evaluate_material_card,
     tabulated_wavelengths_um,
 )
+from gsim.fdtd.field_requests import FieldsConfig
+from gsim.fdtd.mode_selection import ModeSelection
 from gsim.fdtd.models import FDTDConfigError, MeshManifest
 
 
@@ -117,11 +127,17 @@ class RegionConfig(_StrictModel):
 
 
 class PortConfig(_StrictModel):
-    """Layer assignment and outward normal for a port physical group."""
+    """Layer assignment, outward normal and receiver mode of a port group.
+
+    ``mode`` is the guided mode this port reads. An absent ``mode`` reads the
+    same mode as the source; a present one replaces the source's selection
+    for this port, field by field.
+    """
 
     phys_group: int = Field(gt=0)
     layer: str = Field(min_length=1)
     normal: tuple[int, int, int]
+    mode: ModeSelection | None = None
 
     @model_validator(mode="after")
     def validate_axis_aligned_normal(self) -> PortConfig:
@@ -131,6 +147,15 @@ class PortConfig(_StrictModel):
         ):
             raise ValueError("port normal must be one signed Cartesian unit axis")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_port(self, handler: SerializerFunctionWrapHandler):
+        """Omit an unset receiver mode so existing configurations are unchanged."""
+        # An unannotated return preserves the model's serialization JSON schema.
+        data = handler(self)
+        if self.mode is None:
+            data.pop("mode", None)
+        return data
 
 
 class GeometryConfig(_StrictModel):
@@ -213,6 +238,7 @@ class PlaneMonitorConfig(_StrictModel):
     wavelengths: list[float] | None = None
     heatmap: HeatmapConfig | None = None
     fiber_mode: FiberModeConfig | None = None
+    fields: FieldsConfig | None = None
 
     @model_validator(mode="after")
     def validate_plane(self) -> PlaneMonitorConfig:
@@ -242,6 +268,7 @@ class ExcitationConfig(_StrictModel):
     num_wavelengths: int = Field(ge=1)
     amplitude: float = 1.0
     default_port: str | None = Field(default=None, min_length=1)
+    mode: ModeSelection | None = None
     dipole: DipoleConfig | None = None
     line_current: LineCurrentConfig | None = None
     gaussian_beam: GaussianBeamConfig | None = None
@@ -268,6 +295,8 @@ class ExcitationConfig(_StrictModel):
             return self
         if self.default_port is not None:
             raise ValueError(f"{self.type} excitation cannot use default_port")
+        if self.mode is not None:
+            raise ValueError(f"{self.type} excitation cannot select a guided mode")
         for source_type, block in source_blocks.items():
             if (source_type == self.type) != (block is not None):
                 raise ValueError(
@@ -346,6 +375,24 @@ class FDTDConfig(_StrictModel):
             raise ValueError(
                 f"default_port {self.excitation.default_port!r} is not declared"
             )
+        mode = self.excitation.mode
+        if mode is not None and mode.te_axis is not None:
+            axis_index = "xyz".index(mode.te_axis)
+            for port_name, port in self.geometry.ports.items():
+                if port.normal[axis_index] != 0:
+                    raise ValueError(
+                        "Mode selection te_axis must be transverse to every "
+                        f"guided port: {mode.te_axis!r} is longitudinal "
+                        f"to port {port_name!r}."
+                    )
+        for port_name, port in self.geometry.ports.items():
+            if port.mode is None or port.mode.te_axis is None:
+                continue
+            if port.normal["xyz".index(port.mode.te_axis)] != 0:
+                raise ValueError(
+                    "Port mode te_axis must be transverse to its port: "
+                    f"{port.mode.te_axis!r} is longitudinal to port {port_name!r}."
+                )
         monitor_names = [monitor.name for monitor in self.monitors]
         if len(monitor_names) != len(set(monitor_names)):
             raise ValueError("monitor names must be unique")
@@ -555,6 +602,7 @@ def build_fdtd_config(
     gaussian_beam: GaussianBeamConfig | None = None,
     monitors: list[PlaneMonitorConfig] | None = None,
     dispersion: bool = False,
+    port_modes: Mapping[str, ModeSelection] | None = None,
 ) -> FDTDConfig:
     """Build and cross-validate a GDSFactory FDTD config from a mesh manifest.
 
@@ -562,10 +610,20 @@ def build_fdtd_config(
     wavelength, with one warning naming every card that varies over the
     source band. With ``dispersion``, such cards are written as dispersive
     models instead.
+
+    ``port_modes`` maps guided port names to the mode each reads, written as
+    ``geometry.ports.<name>.mode``. A port left out reads the source's mode.
     """
     if background_material not in material_snapshots:
         raise FDTDConfigError(
             f"Background material {background_material!r} has no snapshot."
+        )
+    port_modes = dict(port_modes or {})
+    unknown_ports = sorted(port_modes.keys() - manifest.ports.keys())
+    if unknown_ports:
+        raise FDTDConfigError(
+            f"Output port mode names unknown guided ports {unknown_ports}; "
+            f"declared ports are {sorted(manifest.ports)}."
         )
     if excitation is not None:
         center_wavelength_nm = excitation.center_wavelength
@@ -609,6 +667,7 @@ def build_fdtd_config(
                     phys_group=group.physical_tag,
                     layer=group.layer,
                     normal=group.normal,
+                    mode=port_modes.get(name),
                 )
                 for name, group in manifest.ports.items()
             },
@@ -646,6 +705,7 @@ __all__ = [
     "ExcitationConfig",
     "FDTDConfig",
     "FiberModeConfig",
+    "FieldsConfig",
     "GaussianBeamConfig",
     "GeometryConfig",
     "GridConfig",
