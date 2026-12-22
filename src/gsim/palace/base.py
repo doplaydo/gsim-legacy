@@ -229,12 +229,20 @@ def _resolve_pdk_authoritative_stack(
 
     # Apply material overrides to both canonical names and PDK tokens
     # that resolve to them. Layers retain their original material token.
+    # Each override is laid over the entry of its token, so a property it
+    # does not set stays as the PDK has it.
+    before = dict(canonical.materials)
     for name, props in materials.items():
         target = MATERIAL_ALIASES.get(name.lower(), name.lower())
-        for token in canonical.materials:
-            if MATERIAL_ALIASES.get(token.lower(), token.lower()) == target:
-                canonical.materials[token] = props.to_dict()
-        canonical.materials[name] = props.to_dict()
+        matching = [
+            token
+            for token in before
+            if MATERIAL_ALIASES.get(token.lower(), token.lower()) == target
+        ]
+        for token in matching:
+            canonical.materials[token] = _merge_override(before[token], props)
+        own = before.get(name) or next((before[t] for t in matching), None)
+        canonical.materials[name] = _merge_override(own, props)
 
     # Keep stack free of synthetic air regions; Palace airboxes are
     # generated explicitly from set_airbox().
@@ -271,23 +279,64 @@ def _flat_copy(component: Component) -> Component:
     return copied
 
 
+def _merge_override(
+    base: Mapping[str, Any] | None, props: MaterialConfig
+) -> dict[str, Any]:
+    """Lay a material override over the entry it applies to.
+
+    The properties the override sets win. The others stay as the entry has
+    them, so ``set_material("sio2", loss_tangent=0.01)`` keeps the permittivity.
+    A constant permittivity in the override replaces the dispersion models of
+    the entry, because a model would win over it. A conductivity or a loss
+    tangent above zero replaces the other one of the entry, because Palace
+    takes only one of them per material.
+
+    Args:
+        base: The stack entry before the override, or None if there is none.
+        props: The override recorded by ``set_material``.
+
+    Returns:
+        The properties to write into ``stack.materials``.
+    """
+    override: dict[str, Any] = dict(props.to_dict())
+    if not base:
+        return override
+    merged = {**base, **override}
+    if "permittivity" in override:
+        merged.pop("dispersion_models", None)
+    for given, other in (
+        ("conductivity", "loss_tangent"),
+        ("loss_tangent", "conductivity"),
+    ):
+        if override.get(given) and other not in override:
+            merged.pop(other, None)
+    return merged
+
+
 def _apply_material_overrides(
     stack: LayerStack, materials: Mapping[str, MaterialConfig]
 ) -> None:
     """Write the overrides into ``stack.materials``.
 
-    An override replaces the entry with its exact name. If the stack has none,
-    it replaces the only entry that differs from it in case, because layers
-    look their material up by the spelling of the stack.
+    An override is laid over the entry with its exact name and written under
+    that name. If the stack has none, it is laid over the only entry that
+    differs from it in case, and written under both names, because layers
+    look their material up by the spelling of the stack. A property that the
+    override does not set stays as the entry has it.
     """
     stack_names = set(stack.materials)
     for name, props in materials.items():
-        stack.materials[name] = props.to_dict()
-        if name in stack_names:
-            continue
         same = [key for key in stack_names if key.lower() == name.lower()]
-        if len(same) == 1 and same[0] not in materials:
-            stack.materials[same[0]] = props.to_dict()
+        sibling = same[0] if name not in stack_names and len(same) == 1 else None
+        source = name if sibling is None else sibling
+        before = stack.material_entry_before_override(source)
+        merged = _merge_override(before, props)
+        keys = [name]
+        if sibling is not None and sibling not in materials:
+            keys.append(sibling)
+        for key in keys:
+            stack.materials[key] = dict(merged)
+            stack.record_material_override(key, before, merged)
 
 
 def _resolve_layer_stack(

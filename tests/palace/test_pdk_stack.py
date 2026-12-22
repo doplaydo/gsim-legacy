@@ -104,6 +104,23 @@ def test_canonical_material_override_reaches_alias_tokens() -> None:
 
 
 @pytest.mark.usefixtures("_ihp_active")
+def test_partial_override_keeps_the_rest_of_the_pdk_material() -> None:
+    reference = DrivenSim()
+    reference.set_stack(pdk_authoritative=True)
+    metal_token = reference._resolve_stack().layers["metal1"].material
+    card = reference._resolve_stack().materials[metal_token]
+    assert card["conductivity"] == 21.64e6
+
+    sim = DrivenSim()
+    sim.set_stack(pdk_authoritative=True)
+    sim.set_material("aluminum", permittivity=2.0)
+    entry = sim._resolve_stack().materials[metal_token]
+
+    assert entry["permittivity"] == 2.0
+    assert entry["conductivity"] == card["conductivity"]
+
+
+@pytest.mark.usefixtures("_ihp_active")
 def test_overlay_alone_produces_mesh_volumes(tmp_path) -> None:
     """Notebooks only need the flag: the overlay supplies the BEOL/passivation."""
     sim = DrivenSim()

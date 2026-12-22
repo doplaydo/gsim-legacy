@@ -910,7 +910,11 @@ def generate_palace_config(
         elif is_via:
             sigma = mat_props.get("conductivity", 0.0)
             mat_entry["Permittivity"] = 1.0
-            if isinstance(sigma, (int, float)) and sigma > 0:
+            # A diagonal conductivity is written as the three values, as for
+            # the other domains. Dropping it would leave an insulating via.
+            if (isinstance(sigma, (int, float)) and sigma > 0) or isinstance(
+                sigma, list
+            ):
                 mat_entry["Conductivity"] = sigma
         elif is_shaped_dielectric:
             perm = mat_props.get("permittivity", 1.0)
@@ -999,9 +1003,17 @@ def generate_palace_config(
         layer = stack.layers.get(layer_name)
         if layer:
             mat_props = stack_materials.get(layer.material, {})
+            sigma_surface = mat_props.get("conductivity", 5.8e7)
+            if isinstance(sigma_surface, list):
+                # Palace takes one conductivity for a conductor surface.
+                raise ValueError(
+                    f"Material {layer.material!r} of layer {layer_name!r} has a "
+                    f"diagonal conductivity {sigma_surface}; a conductor surface "
+                    "needs a single value."
+                )
             conductor: dict[str, object] = {
                 "Attributes": [info["phys_group"]],
-                "Conductivity": mat_props.get("conductivity", 5.8e7),
+                "Conductivity": sigma_surface,
                 "Thickness": layer.zmax - layer.zmin,
             }
             if crack_conductors:

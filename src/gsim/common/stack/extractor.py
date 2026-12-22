@@ -170,6 +170,43 @@ class LayerStack(BaseModel):
         """Remember substrate layers left out of the stack (informational)."""
         self._omitted_substrate_layers = list(layers)
 
+    # Material entries that a user override was written over: name ->
+    # (entry before the override, entry as written). Not serialized.
+    _material_overrides: dict[str, tuple[dict | None, dict]] = PrivateAttr(
+        default_factory=dict
+    )
+
+    def material_entry_before_override(self, name: str) -> dict | None:
+        """Return the entry of ``name`` as it was before an override was written.
+
+        A stack that is reused in place keeps the override of the last run in
+        ``materials``. This returns what the entry held before that override,
+        so that a new override does not build on the old one. An entry that
+        was edited after the override was written counts as it is.
+
+        Args:
+            name: Material name, as spelled in ``materials``.
+
+        Returns:
+            A copy of the entry, or None if the stack has none.
+        """
+        current = self.materials.get(name)
+        record = self._material_overrides.get(name)
+        entry = record[0] if record is not None and current == record[1] else current
+        return None if entry is None else dict(entry)
+
+    def record_material_override(
+        self, name: str, before: dict | None, written: dict
+    ) -> None:
+        """Remember what an override replaced in the entry of ``name``.
+
+        Args:
+            name: Material name, as spelled in ``materials``.
+            before: The entry before the override, or None if there was none.
+            written: The entry that was written into ``materials``.
+        """
+        self._material_overrides[name] = (before, dict(written))
+
     @classmethod
     def from_layer_list(cls, layerList: list[Layer]) -> LayerStack:
         """Build a LayerStack from a list of Layer objects.
