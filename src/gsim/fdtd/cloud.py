@@ -9,12 +9,25 @@ from gsim.common.cloud import CloudJobMixin, Verbosity
 
 
 class CloudWorkflowMixin(CloudJobMixin):
-    """Keep preview and full jobs distinct while sharing upload/cache handling."""
+    """Keep preview and full jobs distinct while sharing upload/cache handling.
+
+    A dry run writes ``run.dry_run = true`` into ``config.json``, so its input
+    hash differs from the hash of the full run. A cache lookup for a dry run
+    can only match another dry run, and a full run never matches a dry run.
+    """
 
     _dry_run: bool = False
 
     def upload(self, *, verbose: bool = True, dry_run: bool = False) -> str:
-        """Upload inputs for a full simulation or source-mode preview."""
+        """Upload inputs for a full simulation or source-mode preview.
+
+        Args:
+            verbose: Print progress messages.
+            dry_run: Write inputs for a preview that does no time stepping.
+
+        Returns:
+            The ``job_id`` of the uploaded job.
+        """
         self._dry_run = dry_run
         return super().upload(verbose=verbose)
 
@@ -28,7 +41,24 @@ class CloudWorkflowMixin(CloudJobMixin):
         poll_interval: float = 5.0,
         dry_run: bool = False,
     ) -> Any:
-        """Run cloud FDTD, or inspect grid/source modes without time stepping."""
+        """Run cloud FDTD, or inspect grid and source modes without time stepping.
+
+        Args:
+            parent_dir: Where to create the sim directory.
+            verbose: ``"quiet"``, ``"status"`` or ``"full"``.
+            wait: Block until results are ready. If ``False``, return the job id.
+            check_cache: Reuse a finished job with byte-identical inputs. A dry
+                run only matches another dry run.
+            poll_interval: Seconds between status polls while waiting.
+            dry_run: Ask the solver for the grid and the source mode only.
+
+        Returns:
+            The parsed result when ``wait`` is true, else the ``job_id``.
+
+        Raises:
+            RuntimeError: If ``dry_run`` is true and the cloud solver returns a
+                result that did time stepping.
+        """
         self._dry_run = dry_run
         return super().run(
             parent_dir,
@@ -45,7 +75,20 @@ class CloudWorkflowMixin(CloudJobMixin):
         parent_dir: str | Path | None = None,
         poll_interval: float = 5.0,
     ) -> Any:
-        """Retrieve results and reject backends that ignored a dry-run request."""
+        """Retrieve results and reject backends that ignored a dry-run request.
+
+        Args:
+            verbose: ``"quiet"``, ``"status"`` or ``"full"``.
+            parent_dir: Where to create the sim-data directory.
+            poll_interval: Seconds between status polls.
+
+        Returns:
+            The parsed result.
+
+        Raises:
+            RuntimeError: If this is a dry run and the result did time stepping
+                or has no source mode for an eigenmode source.
+        """
         result = super().wait_for_results(
             verbose=verbose,
             parent_dir=parent_dir,
@@ -57,9 +100,9 @@ class CloudWorkflowMixin(CloudJobMixin):
             or (result.excitation_type == "eigenmode" and result.source_mode is None)
         ):
             raise RuntimeError(
-                "The cloud FDTD backend did not return a dry run with zero "
-                "timesteps. Update the FDTD cloud image to one supporting "
-                "run.dry_run and source-mode export."
+                "The cloud FDTD solver does not support dry runs yet: the job "
+                "did time stepping or returned no source mode. Run without "
+                "dry_run=True."
             )
         return result
 

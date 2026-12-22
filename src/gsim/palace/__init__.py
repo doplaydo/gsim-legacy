@@ -4,7 +4,8 @@ This module provides a comprehensive API for setting up and running
 electromagnetic simulations using the Palace solver with gdsfactory components.
 
 Features:
-    - Problem-specific simulation classes (DrivenSim, EigenmodeSim, ElectrostaticSim)
+    - Problem-specific simulation classes (DrivenSim, EigenmodeSim,
+      ElectrostaticSim, MagnetostaticSim, BoundaryModeSim)
     - Layer stack extraction from PDK
     - Lumped-port geometry (inplane, gap, interlayer, CPW)
     - Mesh generation with quality presets
@@ -81,6 +82,9 @@ from gsim.palace.driven import DrivenSim
 from gsim.palace.eigenmode import EigenmodeSim
 from gsim.palace.electrostatic import ElectrostaticSim
 
+# Memory and time estimate of a run, before it is submitted
+from gsim.palace.estimate import ResourceEstimate, estimate_resources
+
 # Visualization
 from gsim.palace.field_viz import (
     extract_streamplot_inputs_2d,
@@ -110,6 +114,12 @@ from gsim.palace.fields import (
     resolve_scalar_field,
 )
 
+# Inductance matrix of magnetostatic runs
+from gsim.palace.inductance import InductanceMatrix, load_inductance
+
+# Inductance extraction (magnetostatic)
+from gsim.palace.magnetostatic import MagnetostaticSim
+
 # Material resolution with dispersion
 from gsim.palace.materials import resolve_palace_materials_at_frequency
 
@@ -135,6 +145,7 @@ from gsim.palace.models import (
     BoundaryModeSolverConfig,
     CPWPortConfig,
     CrossSectionPlaneConfig,
+    CurrentSourceConfig,
     DrivenConfig,
     DrivenSolverConfig,
     EigenmodeConfig,
@@ -144,12 +155,15 @@ from gsim.palace.models import (
     GeometryConfig,
     LinearSolverConfig,
     MagnetostaticConfig,
+    MagnetostaticSolverConfig,
     MaterialConfig,
+    MeshGrading,
     NumericalConfig,
     PECBlockConfig,
     PortConfig,
     SimulationResult,
     SolverConfig,
+    SuperconductorConfig,
     SymmetryPlaneConfig,
     TerminalConfig,
     TransientConfig,
@@ -254,6 +268,7 @@ __all__ = [
     "CapacitanceMatrices",
     "CircuitSynthesis",
     "CrossSectionPlaneConfig",
+    "CurrentSourceConfig",
     "DrivenConfig",
     "DrivenSim",
     "DrivenSolverConfig",
@@ -265,14 +280,18 @@ __all__ = [
     "ElectrostaticSolverConfig",
     "Geometry",
     "GeometryConfig",
+    "InductanceMatrix",
     "Layer",
     "LayerStack",
     "LinearSolverConfig",
     "LumpedTerminal",
     "MagnetostaticConfig",
+    "MagnetostaticSim",
+    "MagnetostaticSolverConfig",
     "MaterialConfig",
     "MaterialProperties",
     "MeshConfig",
+    "MeshGrading",
     "MeshResult",
     "ModalRun",
     "Net",
@@ -285,6 +304,7 @@ __all__ = [
     "PortModes2D",
     "PortType",
     "RLCFit",
+    "ResourceEstimate",
     "SParam",
     "SParams",
     "SelectorContext",
@@ -292,6 +312,7 @@ __all__ = [
     "SolverConfig",
     "Stack",
     "StackLayer",
+    "SuperconductorConfig",
     "SymmetryPlaneConfig",
     "TerminalConfig",
     "TerminalPortSpec",
@@ -322,6 +343,7 @@ __all__ = [
     "degenerate_mode_groups",
     "differential_delay",
     "differential_impedance",
+    "estimate_resources",
     "extract_axis_slice",
     "extract_boundary_cells",
     "extract_from_pdk",
@@ -349,6 +371,7 @@ __all__ = [
     "load_circuit_synthesis",
     "load_field_context",
     "load_fields",
+    "load_inductance",
     "load_modal_run",
     "load_port_mode_fields",
     "load_refinement_history",

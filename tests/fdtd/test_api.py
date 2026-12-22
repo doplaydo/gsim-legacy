@@ -13,6 +13,45 @@ from gsim import fdtd, gcloud
 
 
 @pytest.mark.parametrize(
+    ("background", "expected_name", "expected_index"),
+    [(None, "Air", 1.0), ("SiO2", "SiO2", 1.4440236217)],
+)
+@pytest.mark.parametrize("explicit_bounds", [False, True])
+def test_background_default_and_explicit_silica_export(
+    tmp_path,
+    fdtd_pdk_module,
+    background,
+    expected_name,
+    expected_index,
+    explicit_bounds,
+) -> None:
+    """Default space is air; explicit silica preserves the former environment."""
+    simulation = fdtd.Simulation(pdk=fdtd_pdk_module)
+    if background is not None:
+        simulation.materials(background=background)
+    if explicit_bounds:
+        simulation.domain(z_bounds=(-0.5, 0.8))
+    simulation.geometry("straight", mesh_size_nm=750)
+    simulation.source(port="o1")
+
+    artifacts = simulation.write(tmp_path)
+    document = json.loads(artifacts.config_path.read_text())
+
+    assert simulation.materials.background == expected_name
+    assert document["geometry"]["volumes"]["background"]["material"] == expected_name
+    assert document["background_refractive_index"] == pytest.approx(expected_index)
+    assert document["materials"][expected_name]["refractive_index"] == pytest.approx(
+        expected_index
+    )
+    bounds = document["grid"]["non_pml_bounds"]
+    assert (bounds["min"][2], bounds["max"][2]) == (
+        (-500, 800)
+        if explicit_bounds
+        else (-1000, 1220 if background is None else 1000)
+    )
+
+
+@pytest.mark.parametrize(
     ("mode", "expected"),
     [
         (
@@ -64,6 +103,82 @@ def test_guided_mode_selection_serializes(
 def test_invalid_guided_mode_selection(mode: dict, message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         fdtd.ModeSelection.model_validate(mode)
+
+
+@pytest.mark.parametrize("value", [0, -1.5, float("inf"), float("nan")])
+def test_window_padding_must_be_positive_and_finite(value: float) -> None:
+    with pytest.raises(ValidationError, match="window_padding_wavelengths"):
+        fdtd.ModeSelection(kind="fundamental", window_padding_wavelengths=value)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        {"kind": "fundamental"},
+        {"kind": "mode_order", "mode_order": 2},
+        {"kind": "te_like", "te_axis": "z", "num_candidate_modes": 6},
+        {"kind": "tm_like", "te_axis": "z", "min_polarization_fraction": 0.7},
+    ],
+)
+def test_window_padding_is_allowed_with_every_kind(
+    tmp_path: Path, fdtd_pdk_module, mode: dict
+) -> None:
+    mode = {**mode, "window_padding_wavelengths": 3.0}
+    assert fdtd.ModeSelection.model_validate(mode).window_padding_wavelengths == 3.0
+
+    simulation = fdtd.Simulation(pdk=fdtd_pdk_module)
+    simulation.geometry("straight", mesh_size_nm=750)
+    simulation.source(port="o1", mode=mode)
+    artifacts = simulation.write(tmp_path)
+    document = json.loads(artifacts.config_path.read_text(encoding="utf8"))
+
+    assert document["excitation"]["mode"] == mode
+
+
+def test_window_padding_alone_serializes_and_sizes_the_port_monitor(
+    tmp_path: Path, fdtd_pdk_module
+) -> None:
+    def written(mode: dict | None) -> tuple[dict, dict]:
+        directory = tmp_path / ("none" if mode is None else "padded")
+        directory.mkdir()
+        simulation = fdtd.Simulation(pdk=fdtd_pdk_module)
+        simulation.geometry("straight", mesh_size_nm=750)
+        simulation.source(port="o1", mode=mode)
+        artifacts = simulation.write(directory)
+        config = json.loads(artifacts.config_path.read_text(encoding="utf8"))
+        metadata = json.loads((directory / "metadata.json").read_text(encoding="utf8"))
+        return config, metadata
+
+    default_config, default_metadata = written(None)
+    padded_config, padded_metadata = written(
+        {"kind": "fundamental", "window_padding_wavelengths": 0.5}
+    )
+
+    assert "mode" not in default_config["excitation"]
+    assert padded_config["excitation"]["mode"] == {
+        "kind": "fundamental",
+        "window_padding_wavelengths": 0.5,
+    }
+    # A narrower window than the 1.5-wavelength default needs less memory.
+    assert (
+        padded_metadata["memory"]["estimated_monitor_memory_bytes"]
+        < default_metadata["memory"]["estimated_monitor_memory_bytes"]
+    )
+
+
+def test_window_padding_is_omitted_when_unset(tmp_path: Path, fdtd_pdk_module) -> None:
+    simulation = fdtd.Simulation(pdk=fdtd_pdk_module)
+    simulation.geometry("straight", mesh_size_nm=750)
+    simulation.source(port="o1", mode={"kind": "mode_order", "mode_order": 2})
+
+    artifacts = simulation.write(tmp_path)
+    text = artifacts.config_path.read_text(encoding="utf8")
+
+    assert "window_padding_wavelengths" not in text
+    assert json.loads(text)["excitation"]["mode"] == {
+        "kind": "mode_order",
+        "mode_order": 2,
+    }
 
 
 def test_mode_selection_requires_guided_port(tmp_path: Path, fdtd_pdk_module) -> None:

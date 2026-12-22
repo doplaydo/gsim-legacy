@@ -4,6 +4,7 @@ This module contains Pydantic models for port definitions:
 - PortConfig: Single-element lumped port configuration
 - CPWPortConfig: Coplanar waveguide (two-element) port configuration
 - TerminalConfig: Terminal for electrostatic simulations
+- CurrentSourceConfig: Current source for magnetostatic simulations
 - WavePortConfig: Wave port (domain boundary with mode solving)
 """
 
@@ -242,6 +243,40 @@ class TerminalConfig(BaseModel):
         return Polygon(self.region)
 
 
+class CurrentSourceConfig(BaseModel):
+    """A current source between two ports on one conductor (magnetostatics).
+
+    gsim bridges the gap between the two port faces with a vertical sheet
+    through the thickness of the conductor layer. A unit current enters the
+    conductor at ``plus_port`` and leaves it at ``minus_port`` (passive sign
+    convention); the drawn metal that joins the two ports is the return path.
+
+    Attributes:
+        name: Source name; it labels the row of the inductance matrix.
+        plus_port: Name of the component port where the current enters.
+        minus_port: Name of the component port where the current leaves.
+        layer: Conductor layer of the sheet; ``None`` infers it from the GDS
+            layer of the ports.
+    """
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    name: str
+    plus_port: str
+    minus_port: str
+    layer: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_ports(self) -> Self:
+        """Check that the source names two different ports."""
+        if self.plus_port == self.minus_port:
+            raise ValueError(
+                f"Current source '{self.name}': plus_port and minus_port are "
+                f"both {self.plus_port!r}; a source needs two different ports"
+            )
+        return self
+
+
 class ImpedanceBoundaryConfig(BaseModel):
     """Configuration for an Impedance boundary on a dielectric-dielectric interface.
 
@@ -323,6 +358,14 @@ class WavePortConfig(BaseModel):
             its own default (max(2 x Mode, Mode + 15)).
         eigensolver_verbose: Palace Verbose level for this port's mode
             solve. None uses Palace's own default.
+        eigensolver_max_its: Palace MaxIts (GMRES iteration limit of the
+            linear solve inside the eigenvalue iteration) for this port's
+            mode solve. None uses Palace's own default (45).
+        eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+            this port's mode solve: True factorizes the complex system
+            exactly, False uses a real-valued approximation. None inherits
+            the simulation's linear-solver setting. Needs Palace v0.19 or
+            later.
         modes: Palace mode numbers followed on this port's face, for a
             multimode wave port. Empty (the default) is an ordinary wave
             port that follows ``mode`` only.
@@ -375,6 +418,15 @@ class WavePortConfig(BaseModel):
         default=None,
         ge=0,
         description="Palace Verbose level for this port's mode solve",
+    )
+    eigensolver_max_its: int | None = Field(
+        default=None,
+        gt=0,
+        description="Palace MaxIts for this port's mode solve",
+    )
+    eigensolver_complex_coarse_solve: bool | None = Field(
+        default=None,
+        description="Palace ComplexCoarseSolve for this port's mode solve",
     )
     modes: tuple[int, ...] = Field(
         default=(),

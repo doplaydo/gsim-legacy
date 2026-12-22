@@ -91,7 +91,7 @@ def test_rejects_cloud_results_without_a_mode_preview(monkeypatch, result):
     simulation._job_id = "old-backend"
     simulation._dry_run = True
     monkeypatch.setattr(gcloud, "wait_for_results", lambda *_args, **_kwargs: result)
-    with pytest.raises(RuntimeError, match="Update the FDTD cloud image"):
+    with pytest.raises(RuntimeError, match="does not support dry runs yet"):
         simulation.wait_for_results(verbose="quiet")
 
 
@@ -107,8 +107,17 @@ def test_dry_run_cache_hit_still_validates_backend(monkeypatch):
         "wait_for_results",
         lambda *_args, **_kwargs: SimpleNamespace(dry_run=False),
     )
-    with pytest.raises(RuntimeError, match="zero timesteps"):
+    with pytest.raises(RuntimeError, match="does not support dry runs yet"):
         simulation.run(dry_run=True, check_cache=True, verbose="quiet")
+
+
+def test_trace_classes_keep_their_results_module_names():
+    from gsim.fdtd import results, traces
+
+    for name in ("ComplexTrace", "SParameterResults", "PortOutputResults"):
+        assert getattr(results, name) is getattr(traces, name)
+        assert name in results.__all__
+    assert "port_modes" in (traces.SParameterResults.__doc__ or "")
 
 
 def test_dry_run_failed_upload_retains_shared_staging_cleanup(monkeypatch):

@@ -114,8 +114,8 @@ height. Existing string mappings retain their single-band behavior.
 
 ### Bounded PDK stacks
 
-Keep the PDK's LayerStack unchanged and opt into clipping when the simulation
-uses only a smaller physical window:
+Keep the PDK's LayerStack unchanged and specify the physical window directly.
+Opt in to trimming material geometry with `clip_geometry=True`:
 
 ```python
 sim = fdtd.Simulation(pdk=pdk)
@@ -129,8 +129,40 @@ are required. Sidewall overhangs are retained conservatively. This includes
 films with negative thickness; boundary-only contact has no material volume.
 Intersecting layers keep their original sidewall profiles and are clipped by
 the mesher; the PDK object is not modified. Missing materials inside the window
-still raise an error. With the default `clip_geometry=False`, explicit bounds
-must continue to contain the resolved geometry.
+still raise an error. `GeometryClippingWarning` identifies layers and axes
+where explicit bounds trim or wholly omit material, including truncated
+blanket films. Repeated resolution of the same component/window does not
+repeat this warning. Empty masks and bounds containing all material do not
+warn. Source containment and guided-port face checks still apply.
+
+#### Migration for 0.10.0
+
+`clip_geometry` is deprecated starting with 0.10.0, but remains functional
+through that release. Its default remains `False`: explicit bounds must
+contain the geometry unless `clip_geometry=True` is supplied. Both values
+remain supported in saved domain settings and the JSON schema. Explicit domain
+configuration and assignments emit a `DeprecationWarning` attributed to the
+calling code. Dumps omit an unspecified switch, so ordinary model round trips,
+writes, and previews do not warn about a switch the user never set.
+
+The removal target is **0.12.0 or later**, and only after at least two feature
+releases and 12 months since the first released warning in 0.10.0. If those
+conditions are not met in 0.12.0, removal and automatic clipping move to a later
+incompatible release. Until then, keep the flag wherever clipping is required.
+Cloud cache lookup uses generated input files; changing
+the physical window can change the mesh, configuration, and cache identity.
+
+Levels marked `background=True` fill the physical simulation domain in XY,
+including lateral padding, without requiring a drawn source polygon. Their
+`background_exclude_layers` masks still remove material. Patterned levels follow
+their masks. Every blanket film intersecting the chosen z interval is retained
+and clipped to that interval; films wholly outside it are omitted. Preview and
+written Gmsh geometry use the same domain. Automatic padding is applied once,
+and neither the component nor the PDK stack is modified.
+
+Display metadata such as `info.visible=False` only changes initial viewer
+visibility. Hidden films remain in the simulation and can be enabled for
+inspection.
 
 Port centers and diagnostic windows follow the clipped active bands. Automatic
 diagnostic planes, including their cladding margins, are intersected with the
@@ -198,7 +230,10 @@ sim.domain(
 Explicit axis padding is measured from the resolved geometry bounds. Without
 `padding_z`, automatic Z sizing uses the PDK background stack when present,
 otherwise the shared padding. The shared fallback retains automatic guided-port
-alignment. Explicit axis padding must be zero on a side containing a guided
+alignment. If a blanket film extends past an automatic guided-port face and
+the port lies on the patterned geometry's edge, the film fills up to the port
+plane. Layout annotations can therefore extend past that face without moving
+it. Explicit axis padding must be zero on a side containing a guided
 port: waveguide extensions into padding are not currently supported, and a
 nonzero value on that side raises an error. For a bend with an input on the
 negative X face and an output on the positive Y face, use
@@ -209,8 +244,10 @@ argument have been removed; configure `sim.domain(padding=...)` instead.
 
 Optional `x_bounds`, `y_bounds`, and `z_bounds` tuples set the non-PML physical
 domain in micrometers. Omitted axes remain automatically sized from the
-component, PDK stack, and padding. Explicit bounds must contain the geometry,
-sources, and monitors; guided ports must remain on a domain face. The backend
+component, PDK stack, and padding. With `clip_geometry=True`, explicit bounds
+trim material geometry and must contain sources; guided ports must remain on
+a domain face. Plane monitor
+windows are intersected with the domain and warn if cropped. The backend
 adds PML outside these bounds. The resulting box is written to `config.json` as
 `grid.non_pml_bounds`, in nanometers.
 Do not combine explicit bounds and explicit per-axis padding on the same axis;
@@ -221,12 +258,73 @@ sim.domain(
     x_bounds=(0.0, 35.0),
     y_bounds=(-12.0, 12.0),
     z_bounds=(-1.0, 1.55),
+    clip_geometry=True,
 )
 ```
 
+### Port-based Z sizing
+
+Use `PortZBounds` to fit the physical Z domain to the lowest and
+highest edges of the guided port cross-sections, with the same clearance
+on both sides.
+
+```python
+from gsim import fdtd
+
+sim.domain(z_bounds=fdtd.PortZBounds(margin_um=1.5))
+sim.geometry(component=component)
+```
+
+Choose a numeric `(lower, upper)` tuple for a fixed Z window or `None`
+for the default Z sizing. Use `padding_z` only when `z_bounds` is unset.
+Saved domain settings represent a port-based window as
+`{"mode": "ports", "margin_um": 1.5}` for `z_bounds`.
+
+The inferred window clips material geometry in Z before material-card lookup.
+Selecting `PortZBounds` enables Z clipping. Use explicit Z bounds for layouts
+with free-space ports or without guided ports, or when the domain needs to
+include material beyond the port cross-sections. The solver adds PML outside
+the inferred physical bounds.
+
+## Background default in 0.10.0
+
+The 0.10.0 feature release changes the default simulation background from
+`"SiO2"` to `"Air"`, an ideal lossless, nondispersive material with refractive
+index 1. This intentional change does not target a 0.9.x patch release.
+
+Stack regions continue to use their own material cards and take priority over
+the background. The background fills space not occupied by those regions;
+it does not replace BOX, substrate, cladding, or patterned materials. A domain
+fully filled by stack regions retains those physical material assignments.
+
+Existing calls that omit a background can change behavior in uncovered space.
+Source and receiver references that inherit the background can also change.
+Automatic Z sizing can differ because it follows matching background stack
+levels when available. Unused Air declarations (such as an undrawn undercut)
+do not enlarge the automatic domain. `Air` and its built-in `air` alias use
+the same bounds. Explicit domain bounds remain in force.
+
+For example, a bare gpdk silicon component with no drawn oxide simulates silicon
+in air when the background is omitted, once its material names resolve.
+GDSFactory 9.x uses the lowercase `si` name; with those releases, supply
+`sim.materials(overrides={"si": 3.47})` when the PDK has no card for it.
+Declaring oxide in the LayerStack does
+not create oxide geometry. Select `background="SiO2"` to fill otherwise
+unoccupied space with oxide.
+
+To preserve the former environment, add `sim.materials(background="SiO2")`,
+or retain `background_material="SiO2"` in the historical constructor API.
+Saved settings with an explicit background are unchanged; settings omitting it
+use the new default when loaded. Set `z_bounds` or `padding_z` explicitly if
+preserving an automatically chosen vertical extent matters. Re-exporting
+updates inputs and cache keys; previously generated inputs and results are
+unchanged. The existing FDTD notebooks already choose their backgrounds
+explicitly.
+
 ## Setup visualization
 
-`plot_2d_static()` produces a static Matplotlib cross-section, like the Meep setup view.
+`plot_2d()` produces a static Matplotlib cross-section, like the Meep setup view.
+`plot_2d_static()` remains available with the same behavior and arguments.
 Materials are colored by their real refractive index at the source center
 wavelength, with a colorbar, physical-domain boundary, hatched PML regions, and source
 and monitor annotations where they intersect the slice. The plot uses the FDTD
@@ -234,16 +332,31 @@ transfer mesh, including sidewalls and material priorities. All physical groups
 are shown by default; `show_groups` and `hide_groups` select physical group names.
 
 ```python
-ax = sim.plot_2d_static()                               # XY at geometry midpoint
-ax = sim.plot_2d_static(axis="z", position_um=0.11)      # XY at z = 0.11 µm
-ax = sim.plot_2d_static(axis="x", position_um=0, show_mesh=True)  # YZ with mesh edges
+ax = sim.plot_2d()                               # XY at geometry midpoint
+ax = sim.plot_2d(axis="z", position_um=0.11)      # XY at z = 0.11 µm
+ax = sim.plot_2d(axis="x", position_um=0, show_mesh=True)  # YZ with mesh edges
 ax.figure.savefig("cross_section.png", dpi=200, bbox_inches="tight")
 ```
+
+To overlay material boundaries on a field plot, pass its Matplotlib axes with
+`outline_only=True`. Boundaries follow the selected slice and material priority,
+including holes. Touching regions of the same material share one outline.
+This mode preserves existing axes limits, labels, aspect and colorbars, and adds
+no fills, setup annotations, legend or refractive-index colorbar.
+
+```python
+sim.plot_2d_static(axis="y", position_um=0, ax=field_ax, outline_only=True)
+```
+
+The same option is available on `plot_2d()`. Group filters remain available;
+`outline_only=True` cannot be combined with `show_mesh=True`.
 
 The method returns a Matplotlib `Axes`. Pass `ax` to draw into an existing
 subplot, `cmap` to change the index colormap, `legend=False` to hide the legend,
 `aspect="auto"` to fill the axes, or `figsize=(8, 4)` to set the figure size.
 An omitted `position_um` uses the geometry midpoint along the requested axis.
+If explicit bounds clip material on that axis, it uses the bounded domain
+midpoint instead; bounds containing the geometry keep the geometry midpoint.
 The current geometry and material settings are resolved for every call. A
 temporary mesh is generated; the plot does not require selecting a source port
 or writing run artifacts. A selected source port must exist, and sources and
@@ -252,6 +365,11 @@ thickness uses the same per-axis alignment as the metadata estimate: z PML is
 rounded up to a multiple of 16 cells (for example, 20 becomes 32). Guard cells
 are not drawn as PML. Mesh edges describe the tetrahedral transfer mesh,
 rather than the solver's Yee grid.
+Without mesh edges, adjacent cells are merged into material regions with
+antialiased boundaries. Consecutive equally colored physical groups share a
+fill to avoid seams at overlapping edges; their legend entries remain separate.
+SVG and PDF exports retain vector material outlines;
+`show_mesh=True` retains the individual mesh cells and rasterizes the overlay.
 
 The interactive setup views use the GDSFactory FDTD Three.js viewer and do not
 depend on PyVista. Smaller material groups are listed first, followed by the
@@ -271,12 +389,25 @@ mesh. `plot_2d_interactive()` and `plot_3d()` return a standalone `MeshViewer`.
 Each call resolves the current settings and generates a temporary mesh, so edits
 to geometry, meshing, background material, and domain settings appear immediately.
 Previously written simulation artifacts are preserved.
-The 3D viewer uses each PDK stack entry's `info["opacity"]` and layer-view
+The 3D viewer uses PDK layer-view fill colors, falling back to frame colors when
+the fill is absent. Stack `info["color"]` overrides the layer-view color. Colors
+can be CSS color strings; their alpha channel does not change surface opacity.
+An exactly named layer view matching the stack key, or its declared name,
+is preferred over a physical-layer lookup. Otherwise the derived layer view
+is preferred, with the source layer view as a fallback. A drawing layer reused
+by background films of distinct materials does not supply an individual film
+color: those films use explicit stack/named colors or the fallback palette.
+Visibility and opacity still follow their existing PDK defaults.
+For duplicate colored views of a GDS layer, the first effectively visible view
+is preferred, then the first colored view. Missing colors retain the viewer's
+fallback palette, including its port and largest-group colors. These display
+choices do not change the mesh or solver configuration.
+
+The viewer also uses each PDK stack entry's `info["opacity"]` and layer-view
 visibility by default, including hidden parent groups. If several layer views
 refer to the same GDS layer, it is initially visible when any of those views
 and its enclosing groups are visible, regardless of view order. Stack `info["visible"]`
-overrides layer-view visibility. The derived layer view is preferred, with the
-source layer view as a fallback. Only stack entries with resolved geometry have
+overrides layer-view visibility. Only stack entries with resolved geometry have
 their display metadata applied and validated. A zero opacity starts a layer hidden;
 enabling it in the viewer's layer list makes it fully opaque (`opacity=1.0`),
 which can obscure enclosed layers. Explicit `show_groups`
@@ -291,18 +422,26 @@ and total cell count (including PML). Grid counts use the same Python calculatio
 as `metadata.json`, preserving its rounding and per-axis alignment. These values are estimates; the solver
 backend is authoritative when it constructs the final grid.
 
-### 2D plotting APIs and compatibility (0.9.0)
+### 2D plotting migration (0.10.0)
 
-Use `plot_2d_static()` for a Matplotlib `Axes` and export it with
-`ax.figure.savefig(...)`. Use `plot_2d_interactive()` for an HTML `MeshViewer`
-with `.html` and `.save()`.
+The next feature release, 0.10.0, intentionally changes `plot_2d()` from the
+interactive HTML `MeshViewer` to a static Matplotlib `Axes`, making the standard
+2D setup method produce the static preview. Static calls do not emit a deprecation
+warning. `plot_2d_static()` remains a supported equivalent.
 
-The original `plot_2d()` remains an alias for the interactive viewer, accepts
-all original keywords including `height` and `zoom_to_cursor`, and still returns
-`MeshViewer`. Starting with 0.9.0 it emits a `DeprecationWarning` directing callers
-to the explicit methods. The alias will remain for at least two feature releases
-and roughly 12 months after the first released warning. This change does not
-switch its default behavior or remove the old API.
+To make setup examples easier to use, inspect and export, this default changes in
+0.10.0 rather than following the normal two-feature-release, three-month transition.
+Callers using `.html` or `.save()` should change
+their call to `plot_2d_interactive()` to retain the previous interactive behavior.
+Legacy `plot_2d(height=...)` or `plot_2d(zoom_to_cursor=...)` calls continue returning
+the HTML viewer with a `DeprecationWarning`. Removal targets 0.12.0 or later,
+after two feature releases and at least three months since the first released
+warning in 0.10.0. If those conditions are not met, removal moves to a later feature
+release. These viewer keywords cannot be mixed with static-only options
+such as `ax` or `outline_only`. The explicit interactive method remains supported.
+For static exports, use
+`ax.figure.savefig(...)`; `ax`, `cmap`, `legend`, `aspect`, and `figsize` configure
+the static view. This default change is intended for 0.10.0, not a 0.9.x patch.
 
 ## Sources
 
@@ -321,10 +460,80 @@ The selector is also available as `fdtd.ModeSelection`. `te_like` and `tm_like`
 select the first candidate with the requested polarization; those selectors
 require a transverse `te_axis` and can set `num_candidate_modes` and
 `min_polarization_fraction`. With no selector, the fundamental mode is used.
-The implicit guided-port monitors use the same selection as the source.
+Unless `port_modes` says otherwise (next section), the implicit guided-port
+monitors use the same selection as the source.
 `te_axis` is a global coordinate axis and must be transverse to every guided
 port. Components with both x-normal and y-normal ports, such as a 90-degree
 bend, require `te_axis="z"`. Vertical fiber monitors do not use this selector.
+
+The 2D eigenmode window of each guided port is the port box expanded on both
+transverse sides by `window_padding_wavelengths` wavelengths (solver default
+1.5). Raise it for weakly confined modes whose evanescent tail the default
+window cuts off. The solver clamps the padding to between 8 and 64 cells per
+side and to the non-PML interior, so values that need more than 64 cells have no
+further effect. A larger window increases the estimated monitor memory. The
+setting is allowed with every `kind`; to change only the padding, keep the
+fundamental mode explicitly:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "fundamental", "window_padding_wavelengths": 3.0},
+)
+```
+
+### Reading a different mode at an output port
+
+To measure mode conversion, inject one mode at the source port and read another
+at an output port. `port_modes`, on every source type, maps a guided port name
+to the mode that port reads. This injects TE at `o1` and reads TM at `o2`:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "te_like", "te_axis": "y"},
+    port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
+)
+```
+
+With a Gaussian beam at a vertical port (a fiber), or any other source that
+selects no guided mode, the output ports read the fundamental mode unless
+`port_modes` names them. This launches from the fiber at `o2` and reads TM at
+the waveguide port `o1`:
+
+```python
+sim.source(port="o2", port_modes={"o1": {"kind": "tm_like", "te_axis": "y"}})
+```
+
+`te_axis` is the direction of the TE-like mode's electric field. For a strip
+waveguide in the chip plane, TE has its field across the guide in the plane:
+`"y"` for ports facing x, `"x"` for ports facing y. `te_axis="z"` names the
+mode with a vertical field, which is the TM-like one of a strip waveguide.
+The [polarization example](../nbs/fdtd_grating_coupler_polarization.md) launches
+a fiber beam at a grating coupler and plots the TE and TM readings together.
+
+`write()` stores the selection as `geometry.ports.<name>.mode` in `config.json`.
+Ports not listed keep reading the source's mode, and a configuration without
+`port_modes` is written exactly as before. Each entry is a complete
+`ModeSelection`, so a `te_like` or `tm_like` entry always gives its own
+`te_axis`. That axis only has to be transverse to the port it is set for,
+unlike the source's `te_axis`, which must be transverse to every guided port.
+
+`write()` and `run()` raise `FDTDConfigError` when a listed port is not on the
+component or is a vertical port, and when a
+`te_axis` lies along the port's normal.
+
+The solver starts a port's selection from the source's and replaces the fields
+the port entry sets, so a field the entry leaves unset, such as
+`num_candidate_modes`, is inherited from the source selection.
+
+Result keys stay `S(receive,source)` and do not record modes: with the example
+above, `result.s_parameters["S(o2,o1)"]` is the TE to TM transmission, and
+`S(o1,o1)` is still read in the source's TE mode. Keep that in mind when
+assembling several runs with `fdtd.s_matrix`, which has one entry per port pair
+and cannot tell the mode settings of the runs apart.
+
+### Other source types
 
 Replace `sim.source` to use another physical source:
 
@@ -349,6 +558,20 @@ polarization vectors, focal point, waist, and optional background index. Only
 types return outgoing port amplitudes and powers.
 
 ## Plane monitors
+
+FDTD input exports include a versioned monitor-memory estimate in
+`metadata.json` under `memory.estimated_monitor_memory_bytes`. The estimate
+covers explicit plane monitors, automatic guided-port monitors, spectral field
+accumulators, reference profiles, retained port-mode data, and sample buffers.
+It uses conservative pixel bounds and excludes the main grid, material/PML
+state, and temporary eigensolver workspace. More wavelength points increase
+spectral storage even when no extra monitor is added.
+
+Cloud preparation sends this byte estimate alongside the unchanged Yee-cell
+count as `sizing_requirements.fdtd.estimated_monitor_memory_bytes`. Resource
+selection remains server-owned. Older input directories without the estimate
+retain their cell-count-only sizing request. Diagnostic metadata remains
+excluded from the simulation input hash.
 
 For notebook diagnostics, add center-wavelength field intensity images with one
 call after configuring geometry, source and solver:
@@ -489,6 +712,77 @@ explicitly through `FiberMode.refractive_index` or
 their cache keys; existing downloaded results are unchanged. The simulation
 background default is unchanged by this fix.
 
+### Complex-field export
+
+Request complex plane fields with `Fields`. Omit `fields` to retain the
+existing output, or pass `Fields()` to save all six E/H components at the
+monitor's wavelengths. Components are case-insensitive; explicit selections
+must be nonempty and unique. The field request can select its own wavelengths
+in micrometers and can be used without flux, heatmaps, or a fiber mode.
+
+```python
+sim.monitors.add_plane(
+    name="capture",
+    center_um=(5, 0, 1),
+    size_um=(10, 8, 0),
+    normal="+z",
+    flux=False,
+    fields=fdtd.Fields(
+        components=["ex", "ey", "hx", "hy"],
+        wavelengths_um=[1.54, 1.55, 1.56],
+    ),
+)
+result = sim.run(check_cache=True)
+monitor = result.monitors["capture"]
+sample = monitor.field("ey", wavelength_um=1.55)
+ey = sample.load()  # Complex NumPy array, shape (v, u).
+u_um = sample.coordinates.u_um
+v_um = sample.coordinates.v_um
+sample.metadata["normalization"]  # "raw_dft" for GDSFactory FDTD output.
+```
+
+`monitor.fields` contains the exported component/frequency records. `field()`
+selects the closest exported wavelength for the requested component; inspect
+the returned `wavelength_um`. Real and imaginary sidecars are loaded lazily,
+with shape, dtype, and finite-value checks. A missing file raises an error
+when loaded. Actual sample coordinates and the snapped normal position are
+available through `monitor.field_coordinates` or `sample.coordinates`, in
+micrometers. They can differ from the requested monitor bounds and position.
+
+The plane's `monitor.shape` is `(n_u, n_v)`. Complex-field and heatmap arrays
+are `(n_v, n_u)`: rows follow `v_um`, columns follow `u_um`. For example, a
+plane with three U samples and two V samples reports `(3, 2)` and loads
+arrays of shape `(2, 3)`.
+
+Loading preserves the exported complex values without source normalization,
+noise masking, or phase corrections. `sample.metadata` retains the backend's
+normalization, DFT convention, phase reference, colocation, field-unit system,
+solver time unit, and boundary-interpolation metadata. Raw DFT fields are not
+incident-power-normalized fields or fiber coupling efficiencies. Quantitative
+overlap postprocessing requires consistent normalization and sampling.
+
+`dft_convention="exp(-i*omega*t)"` describes the Fourier **integration kernel**:
+the solver accumulates `sum(field(t) * exp(-i*omega*t) * sample_dt)`.
+The corresponding phasor has time dependence **exp(+iωt)**, so a forward
+wave's phase decreases along its propagation direction. This agrees with
+`result.s_parameters`; the loader does not conjugate either result. Electric
+and magnetic fields use their actual Yee sample times before spatial colocation.
+Missing or unsupported DFT conventions are rejected; legacy results without
+complex-field entries remain supported.
+
+A [recorded straight-waveguide run](https://github.com/gdsfactory/gsim/tree/main/tests/fdtd/data/plane_fields)
+checks both conventions on real output. Its `(25, 32)` arrays retain the forward
+phase decrease, and the independent `0.5 * Re(E × conj(H))` integral agrees with
+the native plane flux within 1.2%. Exact equality is not expected because the
+exported fields are colocated while the native flux retains transverse Yee
+staggering. The sample includes the result JSON and paired arrays.
+
+Selecting fewer components or wavelengths reduces the saved field payload.
+Existing result files without complex fields continue to load normally.
+
+The [grating-coupler example](../nbs/fdtd_focusing_grating_coupler_gpdk.md)
+uses a small notebook helper to calculate Gaussian fiber overlap from saved fields.
+
 ## Results
 
 ```python
@@ -597,13 +891,32 @@ coarse to unwrap phase, this check can stay silent even when the sign is wrong, 
 Phases are referenced where the solver's port monitors sit, and gsim does not de-embed them. The `z0` argument of
 `write_touchstone` only fills the file header, because the S-parameters are normalized per mode.
 
+## Dry runs and the source mode
+
+`sim.run(dry_run=True)` asks the solver for the grid and the mode it injects, without time stepping. The result has
+`dry_run=True`, no S-parameters or monitors, and a
+[`SourceModeResult`][gsim.fdtd.SourceModeResult] in `result.source_mode` for an eigenmode source.
+
+```python
+preview = sim.run(dry_run=True)
+preview.source_mode.plot()
+```
+
+A dry run writes `run.dry_run = true` into `config.json`, so it has its own cache key. `check_cache=True` can only
+reuse another dry run, and a full run never reuses a dry run. If the cloud solver does not support dry runs yet,
+`run` raises a `RuntimeError` instead of returning a result that did time stepping.
+
 ## API reference
 
 - [`Simulation`][gsim.fdtd.Simulation]
+- [`SourceModeResult`][gsim.fdtd.SourceModeResult]
 - [`PortSource`][gsim.fdtd.PortSource]
 - [`DipoleSource`][gsim.fdtd.DipoleSource]
 - [`LineCurrentSource`][gsim.fdtd.LineCurrentSource]
 - [`GaussianBeamSource`][gsim.fdtd.GaussianBeamSource]
 - [`PlaneMonitor`][gsim.fdtd.PlaneMonitor]
+- [`Fields`][gsim.fdtd.Fields]
+- [`ComplexFieldResult`][gsim.fdtd.ComplexFieldResult]
+- [`FieldCoordinates`][gsim.fdtd.FieldCoordinates]
 - [`FDTDResult`][gsim.fdtd.FDTDResult]
 - [`s_matrix`][gsim.fdtd.s_matrix]

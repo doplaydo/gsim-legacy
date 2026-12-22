@@ -16,6 +16,7 @@ nbs/*.py
 *.egg
 *.egg-info
 *.log
+!tests/palace/fixtures/**/palace.log
 *.manifest
 *.mo
 *.pot
@@ -99,3 +100,6 @@ venv.bak/
 venv/
 wheelhouse/
 wheels/
+
+tcad-bj2012*/
+palace-sim-bj2012*/

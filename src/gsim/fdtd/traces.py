@@ -161,7 +161,13 @@ def _quantity_label(quantity: str) -> str:
 
 
 class SParameterResults(_TraceCollection):
-    """One S-matrix column from an eigenmode-source simulation."""
+    """One S-matrix column from an eigenmode-source simulation.
+
+    Keys name ports only, never modes. When ``PortSource.port_modes`` makes an
+    output port read a different mode from the one injected (for example TE in
+    at ``o1``, TM out at ``o2``), ``S(o2,o1)`` is that mode-converted entry; the
+    modes are in the submitted ``config.json``, not in the key.
+    """
 
     def __getitem__(self, key: str | tuple[str, str]) -> ComplexTrace:
         """Return one trace by tuple key or ``S(receive,source)`` string."""

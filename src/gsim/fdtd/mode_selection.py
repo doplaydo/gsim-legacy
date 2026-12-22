@@ -10,13 +10,29 @@ from gsim.common.config import MutableModel
 
 
 class ModeSelection(MutableModel):
-    """Select a guided mode by order or by TE/TM-like polarization."""
+    """Select a guided mode by order or by TE/TM-like polarization.
+
+    ``window_padding_wavelengths`` is not a selector setting and is allowed
+    with every ``kind``. It sets how far the 2D eigenmode window of each guided
+    port extends beyond the port box on both transverse sides, in wavelengths.
+    The solver default is 1.5. The solver also clamps the padding to between 8
+    and 64 cells and to the non-PML interior, so a very large value cannot
+    exceed 64 cells per side. Increase it for weakly confined modes whose
+    evanescent tail is cut off by the default window. A larger window raises
+    the estimated monitor memory.
+
+    To change only the padding and keep the fundamental mode, use
+    ``ModeSelection(kind="fundamental", window_padding_wavelengths=3)``.
+    """
 
     kind: Literal["fundamental", "mode_order", "te_like", "tm_like"]
     mode_order: int | None = Field(default=None, ge=1)
     te_axis: Literal["x", "y", "z"] | None = None
     num_candidate_modes: int | None = Field(default=None, ge=1)
     min_polarization_fraction: float | None = Field(default=None, ge=0, le=1)
+    window_padding_wavelengths: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
 
     @model_validator(mode="after")
     def validate_selector(self) -> Self:
