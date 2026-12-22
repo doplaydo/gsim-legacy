@@ -509,6 +509,8 @@ sim.source(port="o2", port_modes={"o1": {"kind": "tm_like", "te_axis": "y"}})
 waveguide in the chip plane, TE has its field across the guide in the plane:
 `"y"` for ports facing x, `"x"` for ports facing y. `te_axis="z"` names the
 mode with a vertical field, which is the TM-like one of a strip waveguide.
+The [polarization example](../nbs/fdtd_grating_coupler_polarization.md) launches
+a fiber beam at a grating coupler and plots the TE and TM readings together.
 
 `write()` stores the selection as `geometry.ports.<name>.mode` in `config.json`.
 Ports not listed keep reading the source's mode, and a configuration without
