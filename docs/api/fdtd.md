@@ -891,9 +891,25 @@ coarse to unwrap phase, this check can stay silent even when the sign is wrong, 
 Phases are referenced where the solver's port monitors sit, and gsim does not de-embed them. The `z0` argument of
 `write_touchstone` only fills the file header, because the S-parameters are normalized per mode.
 
+## Dry runs and the source mode
+
+`sim.run(dry_run=True)` asks the solver for the grid and the mode it injects, without time stepping. The result has
+`dry_run=True`, no S-parameters or monitors, and a
+[`SourceModeResult`][gsim.fdtd.SourceModeResult] in `result.source_mode` for an eigenmode source.
+
+```python
+preview = sim.run(dry_run=True)
+preview.source_mode.plot()
+```
+
+A dry run writes `run.dry_run = true` into `config.json`, so it has its own cache key. `check_cache=True` can only
+reuse another dry run, and a full run never reuses a dry run. If the cloud solver does not support dry runs yet,
+`run` raises a `RuntimeError` instead of returning a result that did time stepping.
+
 ## API reference
 
 - [`Simulation`][gsim.fdtd.Simulation]
+- [`SourceModeResult`][gsim.fdtd.SourceModeResult]
 - [`PortSource`][gsim.fdtd.PortSource]
 - [`DipoleSource`][gsim.fdtd.DipoleSource]
 - [`LineCurrentSource`][gsim.fdtd.LineCurrentSource]
