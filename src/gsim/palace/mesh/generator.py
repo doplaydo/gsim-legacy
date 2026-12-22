@@ -174,6 +174,8 @@ class MeshResult:
     periodic_axis: str | None = None
     periodic_translation: tuple[float, float, float] | None = None
     symmetry_plane: dict | None = None
+    #: Normal axis of a native 2D section, or None for a 3D mesh
+    cross_section_axis: str | None = None
 
 
 def _extract_native_2d_rectangles(
@@ -1878,6 +1880,7 @@ def generate_mesh(
                 model_name=model_name,
                 fmax=fmax,
                 periodic_axis=periodic_axis,
+                cross_section_axis=cross_section.axis,
             )
 
         periodic_info: dict[str, object] | None = None

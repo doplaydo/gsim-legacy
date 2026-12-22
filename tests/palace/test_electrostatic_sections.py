@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from gsim.common.stack import Layer, LayerStack
 from gsim.palace import ElectrostaticSim
-from gsim.palace.mesh.generator import generate_mesh
+from gsim.palace.mesh.generator import generate_mesh, write_config
 from gsim.palace.models import CrossSectionPlaneConfig
 from gsim.palace.models.symmetry import SymmetryPlaneConfig
 from tests._electrode_layouts import make_sim
@@ -192,8 +192,9 @@ def test_section_resolves_a_ground_strip_smaller_than_the_mesh_target(
         gmsh.finalize()
 
 
-def test_section_preserves_layer_only_terminal_selection(tmp_path: Path) -> None:
-    sim = sheet_sim(tmp_path)
+def _two_layer_sim(path: Path) -> ElectrostaticSim:
+    """Two terminals by layer, on sheets at z = 0 and z = 2."""
+    sim = sheet_sim(path)
     component, stack = sim.component, sim.stack
     assert component is not None
     assert stack is not None
@@ -210,6 +211,11 @@ def test_section_preserves_layer_only_terminal_selection(tmp_path: Path) -> None
     sim.terminals.clear()
     sim.add_terminal("LOWER", layer="metal")
     sim.add_terminal("UPPER", layer="metal2")
+    return sim
+
+
+def test_section_preserves_layer_only_terminal_selection(tmp_path: Path) -> None:
+    sim = _two_layer_sim(tmp_path)
     sim.set_cross_section("x=2")
     sim.mesh(refined_mesh_size=1, max_mesh_size=5, verbose=False)
     config = json.loads(sim.write_config().read_text())
@@ -218,6 +224,46 @@ def test_section_preserves_layer_only_terminal_selection(tmp_path: Path) -> None
     assert all(terminal["Attributes"] for terminal in terminals)
     assert set(terminals[0]["Attributes"]).isdisjoint(terminals[1]["Attributes"])
     assert "Ground" not in config["Boundaries"]
+
+
+def test_section_rejects_a_layer_terminal_outside_its_window(tmp_path: Path) -> None:
+    sim = _two_layer_sim(tmp_path)
+    sim.set_cross_section("x=2", window_z=(-1, 1))
+    sim.mesh(refined_mesh_size=1, max_mesh_size=5, verbose=False)
+    with pytest.raises(ValueError, match="'UPPER' has no surfaces to drive"):
+        sim.write_config()
+
+
+@pytest.mark.parametrize(
+    ("axis", "permittivity"), [("x", [22, 33, 11]), ("y", [11, 33, 22])]
+)
+def test_deferred_config_keeps_the_axis_of_the_section(
+    tmp_path: Path, axis: str, permittivity: list[int]
+) -> None:
+    """``write_config`` gets the plane from the mesh, not from its caller."""
+    sim = _two_layer_sim(tmp_path)
+    component, stack = sim.component, sim.stack
+    assert component is not None
+    assert stack is not None
+    stack.materials["silicon"]["permittivity"] = [11, 22, 33]
+    mesh = generate_mesh(
+        component,
+        stack,
+        [],
+        tmp_path,
+        simulation_type="electrostatic",
+        cross_section=CrossSectionPlaneConfig(axis=axis, value=2 if axis == "x" else 0),
+        refined_mesh_size=1,
+        max_mesh_size=5,
+        write_config=False,
+    )
+    path = write_config(
+        mesh, stack, [], simulation_type="electrostatic", terminals=sim.terminals
+    )
+    config = json.loads(path.read_text())
+    assert config["Model"]["Lc"] == 1.0
+    materials = [m["Permittivity"] for m in config["Domains"]["Materials"]]
+    assert permittivity in materials
 
 
 @pytest.mark.parametrize(
