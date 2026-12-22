@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 from importlib.resources import files
+from typing import Any
 
 import pytest
 
@@ -41,7 +42,7 @@ console.log(JSON.stringify([...mesh.nodes.values()]));
 """
 
 
-def _run_node(script: str) -> object:
+def _run_node(script: str) -> Any:
     """Run a script under Node and return its JSON output."""
     node_path = shutil.which("node")
     assert node_path is not None
@@ -87,7 +88,7 @@ def node_positions(html: str, mesh_text: str) -> list[list[float]]:
         .replace("INPUT_MESH", json.dumps(mesh_text))
         .replace("PARSER_CODE", parser)
     )
-    return _run_node(script)  # type: ignore[return-value]
+    return _run_node(script)
 
 
 def group_rules(html: str, names: dict[str, str]) -> dict[str, dict[str, object]]:
@@ -112,4 +113,4 @@ def group_rules(html: str, names: dict[str, str]) -> dict[str, dict[str, object]
         .replace("INPUT_NAMES", json.dumps(names))
         .replace("RULES_CODE", rules)
     )
-    return _run_node(script)  # type: ignore[return-value]
+    return _run_node(script)
