@@ -26,7 +26,7 @@ How to read the numbers:
 | Two coupled GSSG lines | Palace (cloud) | 2D port solve, uniform line | n_eff 0.05 %; S21 phase 0.29 deg | `docs/terminal_wave_ports.md:416-427` |
 | CPW de-embedding fit | scikit-rf, gsim fit | synthetic line | L, C, Rs limit 1e-3 | `tests/palace/test_cpw_notebook_validation.py:249-251` |
 | PN junction C(V) | DEVSIM | depletion approximation | limit 35 % | `tests/tcad/test_solve_runtime.py:92-100` |
-| Capacitor on an obtuse mesh | DEVSIM | scikit-fem P1 solve | limit 1e-9 | `tests/tcad/test_edge_couples.py:227-229` |
+| Capacitor on an obtuse mesh | DEVSIM | scikit-fem P1 solve | limit 1e-9 | `tests/tcad/test_edge_couples.py:229-231` |
 | MIM capacitor | Palace electrostatic | IHP compact model | no number stored | `nbs/palace_electrostatic.ipynb:402-413` |
 | IHP SG13G2 L2n0 inductor | Palace | measured S2P, openEMS | **not validated**, see below | `nbs/data/ihp_validation/CONVERGENCE_AUDIT.md:3-6` |
 
@@ -55,7 +55,7 @@ negative reactance", the expected finite-conductivity correction, and asserts 8 
 **Coax with a perfect core, order 2.** The current comes from Ampere's law around the hole in the mesh. The test comment
 says the same three meshes come out 29 %, 17 % and 8 % high at order 1 and within 0.4 % at order 2
 (`tests/femwell/test_z0_extraction.py:141-145`); the test itself runs one mesh and asserts 1 %. femwell's default element
-order is 2 in this checkout (`src/gsim/femwell/adapter.py:220`).
+order is 2 in this checkout (`src/gsim/femwell/adapter.py:378`).
 
 **Palace against femwell.** Both solvers get the same mesh and the same materials, so this checks the agreement of the
 two solvers and not of either with a drawn device (`tests/femwell/test_cross_validation.py:18-21`). The test runs only
@@ -85,7 +85,7 @@ is stored. The notebook [TCAD: PN Junction C(V)](nbs/tcad_pn_junction.md) prints
 
 **Capacitor on an obtuse mesh.** A carriers-off capacitor with obtuse triangles in both dielectrics: DEVSIM with gsim's
 signed couples against an independent P1 finite-element solve. The assertion is 1e-9; the TCAD guide reports 1e-14 and
-35 % high for DEVSIM's own couples (`docs/api/tcad.md:233-234`). The test needs DEVSIM.
+35 % high for DEVSIM's own couples (`docs/api/tcad.md:303-304`). The test needs DEVSIM.
 
 **MIM capacitor.** The notebook compares the Palace mutual capacitance with the IHP `cap_cmim` compact model, but the
 dielectric permittivity is set so that the area term matches the model. The comparison therefore tests the fringe field

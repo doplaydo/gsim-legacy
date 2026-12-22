@@ -14,7 +14,9 @@ classifiers = [
 dependencies = [
   "gdsfactory>=9,<10",
   "gdsfactoryplus>=1.8.20,<3",
-  "gmsh",
+  # gmsh 5 writes MSH 4.2 unless told otherwise, which meshio 5.3 cannot read.
+  # femwell writes its meshes with the default format.
+  "gmsh<5",
   "httpx>=0.28.0",
   "meshio>=5.0.0",
   "nbformat>=4.2.0",
