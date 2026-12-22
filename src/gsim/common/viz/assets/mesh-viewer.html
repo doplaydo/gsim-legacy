@@ -654,18 +654,24 @@
           }
         }
         const groups = new Map();
+        const covered = new Map();
         for (const [key, owners] of faces) {
           const distinct = new Set(owners.map((owner) => owner.group));
-          if (explicitKeys.has(key)) continue;
+          const target = explicitKeys.has(key) ? covered : groups;
           if (owners.length === 1 || distinct.size > 1) {
             for (const group of distinct) {
               const owner = owners.find(
                 (candidate) => candidate.group === group,
               );
-              addFace(groups, group, owner.nodes);
+              addFace(target, group, owner.nodes);
             }
           }
         }
+        // The outer boundary starts hidden. A material whose faces are all
+        // covered by surface groups keeps its own, or nothing would show it.
+        if (options.filterInternalGroups)
+          for (const [group, surface] of covered)
+            if (!groups.has(group)) groups.set(group, surface);
         for (const triangle of mesh.triangles) {
           if (shouldInclude(mesh, triangle.group))
             addFace(groups, triangle.group, triangle.nodes);

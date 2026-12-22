@@ -10,7 +10,12 @@ import pytest
 
 from gsim.common.viz import MeshViewer
 from gsim.palace import DrivenSim
-from tests._viewer_js import group_rules, node_positions, requires_node
+from tests._viewer_js import (
+    group_rules,
+    node_positions,
+    requires_node,
+    surface_groups,
+)
 
 _TETRAHEDRON_MESH = """$MeshFormat
 2.2 0 8
@@ -162,3 +167,31 @@ def test_plot_3d_requires_generated_mesh(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match=r"Call mesh\(\) first"):
         simulation.plot_3d()
+
+
+@requires_node
+def test_plot_3d_draws_a_material_covered_by_the_outer_boundary(tmp_path: Path) -> None:
+    """The boundary group starts hidden, so the material keeps its own faces."""
+    mesh = _TETRAHEDRON_MESH.replace('2 2 "P1"', '2 2 "dielectric__None"').replace(
+        """2
+1 2 2 2 1 1 2 3
+2 4 2 3 1 1 2 3 4
+""",
+        """5
+1 2 2 2 1 1 2 3
+2 2 2 2 1 1 2 4
+3 2 2 2 1 1 3 4
+4 2 2 2 1 2 3 4
+5 4 2 3 1 1 2 3 4
+""",
+    )
+    simulation = DrivenSim()
+    simulation.set_output_dir(tmp_path)
+    (tmp_path / "palace.msh").write_text(mesh, encoding="utf8")
+
+    html = simulation.plot_3d().html
+
+    assert "3_3" in surface_groups(html, mesh)
+    rules = group_rules(html, {"2_2": "dielectric__None", "3_3": "dielectric"})
+    assert rules["2_2"]["show"] is False
+    assert rules["3_3"]["show"] is True

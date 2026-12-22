@@ -47,7 +47,8 @@ def _run_node(script: str) -> Any:
     node_path = shutil.which("node")
     assert node_path is not None
     result = subprocess.run(  # noqa: S603 -- Fixed runtime and repository-owned JS.
-        [node_path, "-e", script],
+        [node_path, "-"],
+        input=script,
         check=True,
         capture_output=True,
         text=True,
@@ -87,6 +88,32 @@ def node_positions(html: str, mesh_text: str) -> list[list[float]]:
         _PARSE_SCRIPT.replace("INPUT_OPTIONS", _options_literal(html))
         .replace("INPUT_MESH", json.dumps(mesh_text))
         .replace("PARSER_CODE", parser)
+    )
+    return _run_node(script)
+
+
+def surface_groups(html: str, mesh_text: str) -> list[str]:
+    """Return the tags of the groups that the 3D view draws for a mesh.
+
+    Args:
+        html: Viewer document built by ``plot_mesh_interactive``.
+        mesh_text: The Gmsh file text embedded in that document.
+
+    Returns:
+        The group tags, such as ``"3_1"``, in no particular order.
+    """
+    template = _template()
+    helpers = re.findall(
+        r"^      function .*?^      }", template, re.MULTILINE | re.DOTALL
+    )
+    script = "\n".join(
+        [
+            f"const options = {_options_literal(html)};",
+            "const meshUnitUm = options.meshUnitUm;",
+            *helpers,
+            f"const mesh = parseGmsh({json.dumps(mesh_text)});",
+            "console.log(JSON.stringify([...surfaceGroups(mesh).keys()]));",
+        ]
     )
     return _run_node(script)
 
