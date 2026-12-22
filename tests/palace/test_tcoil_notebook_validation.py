@@ -108,6 +108,7 @@ def test_drc_exports_simulated_frame(tmp_path):
     gf = pytest.importorskip("gdsfactory")
     ihp = pytest.importorskip("ihp")
     from gdsfactory.typings import LayerSpec
+    from kfactory import kdb
 
     ihp.PDK.activate()
     namespace = {"gf": gf, "Component": gf.Component, "LayerSpec": LayerSpec}
@@ -149,7 +150,12 @@ def test_drc_exports_simulated_frame(tmp_path):
         compile(ast.Module(body=[export], type_ignores=[]), str(NOTEBOOK), "exec"),
         namespace,
     )
-    loaded = gf.import_gds(gds)
-    metal1 = gf.get_layer_tuple("Metal1drawing")
-    assert loaded.get_polygons(by="tuple")[metal1]
-    assert loaded.dbbox() == framed.dbbox()
+    # Read the file with klayout. In gdsfactory's shared layout a cell cached by
+    # another test can hold a second (8, 0) layer, and the lookup then finds the
+    # empty one (https://github.com/gdsfactory/gdsfactory/issues/4967).
+    layout = kdb.Layout()
+    layout.read(str(gds))
+    metal1 = layout.find_layer(8, 0)
+    assert metal1 is not None
+    assert not kdb.Region(layout.top_cell().begin_shapes_rec(metal1)).is_empty()
+    assert layout.top_cell().dbbox() == framed.dbbox()
