@@ -274,15 +274,20 @@ def _flat_copy(component: Component) -> Component:
 def _apply_material_overrides(
     stack: LayerStack, materials: Mapping[str, MaterialConfig]
 ) -> None:
-    """Write the overrides into ``stack.materials``, ignoring the case of names.
+    """Write the overrides into ``stack.materials``.
 
-    Layers look their material up by the exact name of the stack, so an
-    override also replaces every entry that differs from it only in case.
+    An override replaces the entry with its exact name. If the stack has none,
+    it replaces the only entry that differs from it in case, because layers
+    look their material up by the spelling of the stack.
     """
+    stack_names = set(stack.materials)
     for name, props in materials.items():
-        same = [key for key in stack.materials if key.lower() == name.lower()]
-        for key in {*same, name}:
-            stack.materials[key] = props.to_dict()
+        stack.materials[name] = props.to_dict()
+        if name in stack_names:
+            continue
+        same = [key for key in stack_names if key.lower() == name.lower()]
+        if len(same) == 1 and same[0] not in materials:
+            stack.materials[same[0]] = props.to_dict()
 
 
 def _resolve_layer_stack(
