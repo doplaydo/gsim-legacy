@@ -50,6 +50,18 @@ def fake_get_stack(monkeypatch):
     return calls
 
 
+def test_an_override_ignores_the_case_of_the_stack_name():
+    """A layer reads its metal by the stack's own spelling, here ``aluminum``."""
+    stack = _prebuilt_stack()
+    metal = MaterialConfig.conductor(conductivity=1e7)
+
+    _resolve_layer_stack(stack, {"_prebuilt": True}, {"ALUMINUM": metal})
+
+    assert stack.materials["aluminum"] == metal.to_dict()
+    assert stack.materials["ALUMINUM"] == metal.to_dict()
+    assert stack.materials["sio2"] == {"type": "dielectric", "permittivity": 3.9}
+
+
 def test_prebuilt_stack_gets_material_overrides_in_place(overrides):
     """F4: a prebuilt stack comes back as the same object, with overrides written in."""
     stack = _prebuilt_stack()

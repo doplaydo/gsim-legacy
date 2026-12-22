@@ -271,6 +271,20 @@ def _flat_copy(component: Component) -> Component:
     return copied
 
 
+def _apply_material_overrides(
+    stack: LayerStack, materials: Mapping[str, MaterialConfig]
+) -> None:
+    """Write the overrides into ``stack.materials``, ignoring the case of names.
+
+    Layers look their material up by the exact name of the stack, so an
+    override also replaces every entry that differs from it only in case.
+    """
+    for name, props in materials.items():
+        same = [key for key in stack.materials if key.lower() == name.lower()]
+        for key in {*same, name}:
+            stack.materials[key] = props.to_dict()
+
+
 def _resolve_layer_stack(
     stack: LayerStack | None,
     stack_kwargs: Mapping[str, Any],
@@ -299,9 +313,7 @@ def _resolve_layer_stack(
     """
     # If a custom stack was given via set_stack(layer_stack), use it
     if stack is not None and stack_kwargs.get("_prebuilt"):
-        # Apply material overrides
-        for name, props in materials.items():
-            stack.materials[name] = props.to_dict()
+        _apply_material_overrides(stack, materials)
         return stack
 
     if stack_kwargs.get("pdk_authoritative"):
@@ -319,9 +331,7 @@ def _resolve_layer_stack(
     }
     built = get_stack(yaml_path=stack_kwargs.get("yaml_path"), **kwargs)
 
-    # Apply material overrides
-    for name, props in materials.items():
-        built.materials[name] = props.to_dict()
+    _apply_material_overrides(built, materials)
 
     # Keep stack free of synthetic air regions; Palace airboxes are
     # generated explicitly from set_airbox().
