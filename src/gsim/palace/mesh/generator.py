@@ -19,6 +19,7 @@ from .config_generator import (
     write_config,
 )
 from .geometry import (
+    MIN_VOLUME_THICKNESS_UM,
     GeometryData,
     add_dielectrics,
     add_metals,
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 
     from gsim.common.stack import LayerStack
     from gsim.palace._margins import Margin
+    from gsim.palace.base import OuterBoundary
     from gsim.palace.models import (
         BoundaryModeConfig,
         CrossSectionPlaneConfig,
@@ -186,6 +188,16 @@ class MeshResult:
     cross_section_axis: str | None = None
 
 
+def _is_planar_metal(stack: LayerStack, layer_name: str, z0: float, z1: float) -> bool:
+    """Whether a metal section is a zero-thickness sheet in the 2D cross-section."""
+    layer = stack.layers.get(layer_name)
+    return (
+        layer is not None
+        and layer.layer_type in {"conductor", "via"}
+        and z1 - z0 < MIN_VOLUME_THICKNESS_UM
+    )
+
+
 def _extract_native_2d_rectangles(
     component,
     stack: LayerStack,
@@ -193,8 +205,13 @@ def _extract_native_2d_rectangles(
     *,
     electrostatic: bool = False,
     planar_conductors: bool = False,
-) -> list[dict[str, float | str]]:
-    """Map stack slices to the mesh plane, retaining electrostatic sheets."""
+) -> list[dict[str, float | str | bool]]:
+    """Map stack slices to the mesh plane.
+
+    A sheet comes back with ``v0 == v1``, its bottom face. In an electrostatic
+    section every conductor is a sheet. In a mode section it is a metal thinner
+    than ``MIN_VOLUME_THICKNESS_UM``, which also has ``planar`` set.
+    """
     from gsim.common import cross_section as section_utils
 
     if cross_section.axis not in {"x", "y"}:
@@ -205,7 +222,7 @@ def _extract_native_2d_rectangles(
         else section_utils.extract_xz_rectangles(component, stack, cross_section.value)
     )
     horizontal = "y" if cross_section.axis == "x" else "x"
-    rects = []
+    rects: list[dict[str, float | str | bool]] = []
     for rect in section:
         layer = stack.layers[rect.layer_name]
         h0, h1 = (
@@ -213,6 +230,9 @@ def _extract_native_2d_rectangles(
             float(getattr(rect, f"{horizontal}1")),
         )
         v0, v1 = float(rect.zmin), float(rect.zmax)
+        planar = not electrostatic and _is_planar_metal(stack, rect.layer_name, v0, v1)
+        if planar:
+            v1 = v0
         if electrostatic and layer.layer_type in {"conductor", "via"}:
             if layer.layer_type == "via" or (v1 != v0 and not planar_conductors):
                 raise ValueError(
@@ -220,14 +240,18 @@ def _extract_native_2d_rectangles(
                     "or planar_conductors=True, and do not support vias."
                 )
             v1 = v0
-        if (
-            h1 <= h0
-            or v1 < v0
-            or (v1 == v0 and not (electrostatic and layer.layer_type == "conductor"))
-        ):
+        sheet = planar or (electrostatic and layer.layer_type == "conductor")
+        if h1 <= h0 or v1 < v0 or (v1 == v0 and not sheet):
             continue
         rects.append(
-            {"layer_name": rect.layer_name, "h0": h0, "h1": h1, "v0": v0, "v1": v1}
+            {
+                "layer_name": rect.layer_name,
+                "h0": h0,
+                "h1": h1,
+                "v0": v0,
+                "v1": v1,
+                "planar": planar,
+            }
         )
     return rects
 
@@ -358,11 +382,21 @@ def _generate_native_2d_groups(
 
     outer_surface = kernel.addRectangle(hmin, vmin, 0.0, hmax - hmin, vmax - vmin)
     layer_inputs: list[tuple[str, int]] = []
-    sheet_inputs: list[tuple[str, int]] = []
 
+    # Planar metal is a line on the dielectric interface: its curve is
+    # fragmented with the dielectric surfaces so both sides share it.
+    sheet_inputs: list[tuple[str, int]] = []
     for rect in section_rects:
         h0 = max(float(rect["h0"]), hmin)
         h1 = min(float(rect["h1"]), hmax)
+        if rect.get("planar"):
+            v = float(rect["v0"])
+            if h1 <= h0 or not vmin <= v <= vmax:
+                continue
+            p0 = kernel.addPoint(h0, v, 0.0)
+            p1 = kernel.addPoint(h1, v, 0.0)
+            sheet_inputs.append((str(rect["layer_name"]), kernel.addLine(p0, p1)))
+            continue
         v0 = max(float(rect["v0"]), vmin)
         v1 = min(float(rect["v1"]), vmax)
         if electrostatic and rect["v0"] == rect["v1"]:
@@ -421,6 +455,20 @@ def _generate_native_2d_groups(
         [(2, tag) for _, tag in layer_inputs] + [(1, tag) for _, tag in sheet_inputs],
     )
     kernel.synchronize()
+
+    # The sheets of a mode section. Those of an electrostatic section are
+    # grouped by net further down.
+    mode_sheets = [] if electrostatic else sheet_inputs
+    sheet_pieces: dict[str, set[int]] = {}
+    for idx, (layer_name, _tag) in enumerate(mode_sheets, start=len(layer_inputs) + 1):
+        pieces = {tag for dim, tag in out_map[idx] if dim == 1}
+        if not pieces:
+            raise ValueError(
+                f"Zero-thickness conductor '{layer_name}' has no curve in cross "
+                f"section '{cross_section.spec}'."
+            )
+        sheet_pieces.setdefault(layer_name, set()).update(pieces)
+    planar_curves: set[int] = set().union(*sheet_pieces.values())
 
     groups: dict = {
         "volumes": {},
@@ -715,10 +763,30 @@ def _generate_native_2d_groups(
                     "tags": curve_tags,
                 }
 
+    # Planar metal is PEC whatever its material: a sheet has no thickness to
+    # take a bulk-conductivity surface impedance from, as in 3D.
+    for layer_name, curves in sorted(sheet_pieces.items()):
+        for ctag in curves:
+            adjacent = set(gmsh.model.getAdjacencies(1, ctag)[0])
+            if not adjacent & vol_pg_surfaces:
+                raise ValueError(
+                    f"Zero-thickness conductor '{layer_name}' has a piece with no "
+                    f"meshed region beside it in cross section "
+                    f"'{cross_section.spec}', so it lies inside other metal or "
+                    "outside the domain."
+                )
+        curve_tags = sorted(curves)
+        pec_pg = gmsh.model.addPhysicalGroup(1, curve_tags)
+        gmsh.model.setPhysicalName(1, pec_pg, f"{layer_name}_pec")
+        groups["pec_surfaces"][layer_name] = {
+            "phys_group": pec_pg,
+            "tags": curve_tags,
+        }
+
     # The 2D background medium (unclaimed domain) is merged into the dielectric
     # groups above, so nothing to add here.
 
-    if sheet_inputs:
+    if electrostatic and sheet_inputs:
         labels = net_labels(nets) if nets is not None else ()
         curves_by_sheet: dict[tuple[str, int | None], set[int]] = {}
         for i, (layer_name, _) in enumerate(sheet_inputs, start=1 + len(layer_inputs)):
@@ -812,7 +880,7 @@ def _generate_native_2d_groups(
             except Exception:
                 continue
             for dim, ctag in bounds:
-                if dim == 1:
+                if dim == 1 and int(ctag) not in planar_curves:
                     curves.add(int(ctag))
         if curves:
             vol_boundary_curves[layer_name] = curves
@@ -923,6 +991,8 @@ def _generate_native_2d_groups(
             continue
         for dim, ctag in boundaries:
             if dim != 1:
+                continue
+            if ctag in planar_curves:
                 continue
             if _curve_on_native_2d_domain_wall(ctag, hmin, vmin, hmax, vmax):
                 outer_curves.add(ctag)
@@ -1566,6 +1636,7 @@ def generate_mesh(
     surface_threads: int = 1,
     split_conductors_by_net: bool = False,
     absorbing_order: int = 2,
+    outer_boundary: OuterBoundary | None = None,
 ) -> MeshResult:
     """Generate mesh for Palace EM simulation.
 
@@ -1656,6 +1727,8 @@ def generate_mesh(
             in ``groups["nets"]``. Needs ``write_config=False``, since the
             config needs the terminals. Ignored for boundary mode.
         absorbing_order: Order (1 or 2) of the absorbing boundary condition
+        outer_boundary: Outer-wall condition ``"pec"``, ``"pmc"`` or
+            ``"absorbing"``; ``None`` derives it from ``absorbing_boundary``.
 
     Returns:
         MeshResult with paths and metadata
@@ -1987,6 +2060,7 @@ def generate_mesh(
                     absorbing_boundary,
                     periodic_axis,
                     absorbing_order=absorbing_order,
+                    outer_boundary=outer_boundary,
                     # tensors are written in the 2D mesh frame (_to_section_frame)
                     cross_section_axis=cross_section.axis,
                 )
@@ -2402,6 +2476,7 @@ def generate_mesh(
                 periodic_axis,
                 periodic_translation=periodic_translation,
                 absorbing_order=absorbing_order,
+                outer_boundary=outer_boundary,
             )
 
     finally:

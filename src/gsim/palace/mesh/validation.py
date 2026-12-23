@@ -471,7 +471,8 @@ def _sheet_contacts(boundaries: dict, mesh_path: Path) -> dict[int, int]:
     for boundary in boundaries.get("Conductivity", []):
         conductor_attributes.update(boundary.get("Attributes", []))
     # Impedance attributes are conductors only when they are conductor
-    # surfaces (superconducting layers); an interface impedance is not one.
+    # surfaces (superconducting layers) or planar sheets (sheet impedances,
+    # named "<layer>_pec" in the mesh); an interface impedance is not one.
     # The mesh names tell them apart, so they are checked against it below.
     impedance_attributes: set[int] = set()
     for boundary in boundaries.get("Impedance", []):
@@ -682,13 +683,15 @@ def validate_mesh(sim) -> ValidationResult:
             try:
                 config = json.loads(config_path.read_text())
                 boundaries = config.get("Boundaries", {})
-                # A superconducting layer is an Impedance entry, so a chip
-                # whose conductors are all superconducting has no other.
+                # A superconducting layer or a sheet impedance is an Impedance
+                # entry, so a chip whose conductors are all of that kind has
+                # no other.
                 has_conductor_bounds = (
                     boundaries.get("Conductivity")
                     or boundaries.get("PEC")
                     or boundaries.get("Terminal")
                     or boundaries.get("Ground")
+                    or (has_pec and boundaries.get("Impedance"))
                     or (
                         getattr(sim, "superconductors", None)
                         and boundaries.get("Impedance")

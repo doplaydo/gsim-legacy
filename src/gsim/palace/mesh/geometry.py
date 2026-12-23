@@ -45,9 +45,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Thinner layers (um) can't mesh as 3D, so a conductor becomes a sheet. Lowered
-# from 0.05 so the IHP MIM 40 nm (0.04 um) high-k dielectric is meshed as a solid
-# volume rather than being dropped (see gdsfactory/IHP#188).
+# Thinner layers (um) can't mesh as 3D, so a conductor becomes a planar sheet, in
+# 3D and in the 2D cross-section. Lowered from 0.05 so the IHP MIM 40 nm
+# (0.04 um) high-k dielectric is meshed as a solid volume rather than being
+# dropped (see gdsfactory/IHP#188).
 MIN_VOLUME_THICKNESS_UM = 0.02
 
 # Merging vias warns when the merged area is more than this factor of the
