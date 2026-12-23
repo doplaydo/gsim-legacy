@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import gmsh
 import numpy as np
 
+from gsim.palace._superconductor import superconductor_boundaries
 from gsim.palace.mesh.floquet import periodic_boundary_config
 from gsim.palace.mesh.gmsh_utils import gmsh_options, mesh_hash
 from gsim.palace.mesh.metadata import (
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from gsim.common.stack import LayerStack
+    from gsim.palace._superconductor import SuperconductorConfig
     from gsim.palace.models import (
         BoundaryModeConfig,
         DrivenConfig,
@@ -221,6 +223,58 @@ def _resolve_impedance_boundaries(
         entries.append(entry)
 
     return entries
+
+
+def _section_attributes(section: object) -> set[int]:
+    """Every integer under an ``Attributes`` key of a section, at any depth."""
+    found: set[int] = set()
+    if isinstance(section, dict):
+        for key, value in section.items():
+            if key == "Attributes" and isinstance(value, list):
+                found.update(int(a) for a in value if isinstance(a, int))
+            else:
+                found.update(_section_attributes(value))
+    elif isinstance(section, list):
+        for item in section:
+            found.update(_section_attributes(item))
+    return found
+
+
+def _check_superconductor_overlap(
+    boundaries: dict[str, Any],
+    user_impedance: list[dict[str, object]],
+    attributes: set[int],
+    *,
+    moved_to_pec: set[int],
+) -> None:
+    """Refuse a superconducting surface that another boundary also claims.
+
+    Palace takes one boundary condition per surface attribute. The attributes
+    of the superconducting layers were taken out of ``Conductivity`` and
+    ``PEC``; what is left to overlap is a user ``Impedance`` entry or an
+    attribute claimed by a port, a wall or a plane.
+
+    Args:
+        boundaries: The boundary sections built so far.
+        user_impedance: The interface or attribute ``Impedance`` entries.
+        attributes: The attributes of the superconducting layers.
+        moved_to_pec: Superconducting attributes put in ``PEC`` on purpose
+            (a boundary-mode run with perfect-conductor conductors).
+
+    Raises:
+        ValueError: If an attribute is claimed twice.
+    """
+    for key, section in [*boundaries.items(), ("Impedance", user_impedance)]:
+        claimed = _section_attributes(section)
+        if key == "PEC":
+            claimed -= moved_to_pec
+        if overlap := claimed & attributes:
+            raise ValueError(
+                f"The surface attributes {sorted(overlap)} of a superconducting "
+                f"layer also appear under Boundaries.{key}. A surface takes one "
+                "boundary condition: remove the other entry or "
+                "the superconductor setting."
+            )
 
 
 def _electrostatic_net_boundaries(
@@ -448,7 +502,15 @@ def _multimode_entries(
                 "Attributes": [attrs_by_port[number]],
                 "Active": False,
             }
-            for key in ("SolverType", "EigenTol", "KSPTol", "MaxSize", "Verbose"):
+            for key in (
+                "SolverType",
+                "EigenTol",
+                "KSPTol",
+                "MaxSize",
+                "Verbose",
+                "MaxIts",
+                "ComplexCoarseSolve",
+            ):
                 if key in template:
                     entry[key] = template[key]
             if pilot := port.pilot_paths.get(mode):
@@ -592,6 +654,7 @@ def generate_palace_config(
     mode_postprocessing: dict[str, list[dict[str, object]]] | None = None,
     cross_section_axis: str | None = None,
     magnetostatic_config: MagnetostaticConfig | None = None,
+    superconductors: Mapping[str, SuperconductorConfig] | None = None,
 ) -> Path:
     """Generate Palace config.json file.
 
@@ -606,6 +669,9 @@ def generate_palace_config(
         driven_config: Optional DrivenConfig for frequency sweep settings.
             When provided, material dispersion is evaluated at the center
             frequency ``(fmin + fmax) / 2`` of the sweep band.
+            Its ``waveport_boundary`` sets the numeric wave-port policy; a
+            driven run without it uses ``"inherit"``, the ``DrivenConfig``
+            default, and other run types keep the PEC approximation.
         eigenmode_config: Optional EigenmodeConfig for eigenproblems settings
         absorbing_boundary: Whether to add an absorbing boundary on the outer walls
         absorbing_order: Order (1 or 2) of that absorbing boundary condition
@@ -631,9 +697,21 @@ def generate_palace_config(
             where they replace ``terminals``.
         magnetostatic_config: Optional MagnetostaticConfig for the
             magnetostatic problem settings; ``Save: 0`` without it.
+        superconductors: Superconducting layers by stack layer name. Each
+            layer's surfaces get a lossless ``Impedance`` entry with the London
+            surface inductance ``Ls`` in place of their ``Conductivity`` or
+            ``PEC`` entry (a boundary-mode run with
+            ``conductor_boundary="pec"`` keeps them perfect conductors). Not
+            for electrostatic or magnetostatic problems.
 
     Returns:
         Path to the generated config.json
+
+    Raises:
+        ValueError: For an unsupported simulation type, or when a
+            superconducting layer is not a conductor of the stack, has no
+            thickness, is used with an electrostatic or magnetostatic problem,
+            or shares a surface with another boundary entry.
     """
     from gsim.palace.models import RefinementConfig
     from gsim.palace.ports.config import PortGeometry
@@ -664,6 +742,17 @@ def generate_palace_config(
         "magnetostatic",
     ):
         raise ValueError(f"Unsupported simulation type: {simulation_type}")
+
+    if superconductors and simulation_type in (
+        "electrostatic",
+        "electrostatics",
+        "magnetostatic",
+    ):
+        raise ValueError(
+            "Superconducting layers (London surface inductance) apply to driven, "
+            "eigenmode and boundary-mode simulations, not "
+            f"{simulation_type!r}: Palace has no surface impedance there."
+        )
 
     sym = groups.get("boundary_surfaces", {}).get("symmetry")
     if sym is not None and simulation_type not in ("driven", "eigenmode"):
@@ -772,6 +861,11 @@ def generate_palace_config(
     # silicon at 1550 nm) rather than the RF constant values.
     stack_materials = stack.materials
     section_axis: str | None = None
+    if simulation_type in {"electrostatic", "electrostatics"} and cross_section_axis:
+        # A 2D electrostatic section is meshed in um; its tensors are written
+        # in the axes of the section mesh.
+        section_axis = cross_section_axis
+        cast(dict[str, Any], config["Model"])["Lc"] = 1.0
     if driven_config is not None:
         from gsim.palace.materials import resolve_palace_materials_at_frequency
 
@@ -852,7 +946,11 @@ def generate_palace_config(
         elif is_via:
             sigma = mat_props.get("conductivity", 0.0)
             mat_entry["Permittivity"] = 1.0
-            if isinstance(sigma, (int, float)) and sigma > 0:
+            # A diagonal conductivity is written as the three values, as for
+            # the other domains. Dropping it would leave an insulating via.
+            if (isinstance(sigma, (int, float)) and sigma > 0) or isinstance(
+                sigma, list
+            ):
                 mat_entry["Conductivity"] = sigma
         elif is_shaped_dielectric:
             perm = mat_props.get("permittivity", 1.0)
@@ -917,16 +1015,41 @@ def generate_palace_config(
     # boundary is exterior and takes no key.
     crack_conductors = simulation_type in ("driven", "eigenmode")
 
+    # Superconducting layers: their surfaces get a lossless Impedance entry
+    # (London surface inductance) instead of a Conductivity or PEC entry.
+    sc_entries, sc_attrs = superconductor_boundaries(
+        superconductors, groups, stack, simulation_type
+    )
+    sc_as_pec = simulation_type == "boundarymode" and conductor_boundary == "pec"
+    if sc_attrs and sc_as_pec:
+        logger.warning(
+            "conductor_boundary='pec': the superconducting layers %s are "
+            "perfect conductors in this boundary-mode run, so the London "
+            "inductance is not in the modes (the 3D wave-port eigenproblem "
+            "treats them the same way).",
+            sorted(superconductors or {}),
+        )
+
     for name, info in groups["conductor_surfaces"].items():
+        if info["phys_group"] in sc_attrs:
+            continue
         # Extract layer name from "layer_xy" / "layer_z" (3D) or use
         # the raw key directly for native 2D conductor boundaries.
         layer_name = name.rsplit("_", 1)[0] if name.endswith(("_xy", "_z")) else name
         layer = stack.layers.get(layer_name)
         if layer:
             mat_props = stack_materials.get(layer.material, {})
+            sigma_surface = mat_props.get("conductivity", 5.8e7)
+            if isinstance(sigma_surface, list):
+                # Palace takes one conductivity for a conductor surface.
+                raise ValueError(
+                    f"Material {layer.material!r} of layer {layer_name!r} has a "
+                    f"diagonal conductivity {sigma_surface}; a conductor surface "
+                    "needs a single value."
+                )
             conductor: dict[str, object] = {
                 "Attributes": [info["phys_group"]],
-                "Conductivity": mat_props.get("conductivity", 5.8e7),
+                "Conductivity": sigma_surface,
                 "Thickness": layer.zmax - layer.zmin,
             }
             if crack_conductors:
@@ -954,7 +1077,9 @@ def generate_palace_config(
 
     # Handle PEC surfaces (planar conductors + PEC blocks)
     pec_attrs: list[int] = [
-        info["phys_group"] for info in groups.get("pec_surfaces", {}).values()
+        info["phys_group"]
+        for info in groups.get("pec_surfaces", {}).values()
+        if info["phys_group"] not in sc_attrs
     ] + wirebond_pec_attrs
     boundaries: dict[str, Any]
     mode_rows: list[PortModeEntry] = []
@@ -1036,6 +1161,11 @@ def generate_palace_config(
                 ):
                     attrs.extend(via_pgs)
                     vias_on_terminal.add(via_name)
+            if not attrs:
+                raise ValueError(
+                    f"Terminal '{terminal.name}' has no surfaces to drive: layer "
+                    f"'{terminal.layer}' has no conductor or via faces in the mesh."
+                )
 
             assigned_pgs.update(attrs)
             terminal_entries.append(
@@ -1092,6 +1222,8 @@ def generate_palace_config(
         boundary_pec = set(pec_attrs)
         if conductors_as_pec:
             boundary_pec.update(conductor_attrs)
+            # A superconducting layer is a perfect conductor in the same sense
+            boundary_pec.update(sc_attrs)
         if boundary_pec:
             boundaries["PEC"] = {"Attributes": sorted(boundary_pec)}
         # Postprocessing-only voltage/impedance paths (mode-V.csv / mode-Z.csv).
@@ -1211,6 +1343,12 @@ def generate_palace_config(
                             wave_port_entry["MaxSize"] = port.eigensolver_max_size
                         if port.eigensolver_verbose is not None:
                             wave_port_entry["Verbose"] = port.eigensolver_verbose
+                        if port.eigensolver_max_its is not None:
+                            wave_port_entry["MaxIts"] = port.eigensolver_max_its
+                        if port.eigensolver_complex_coarse_solve is not None:
+                            wave_port_entry["ComplexCoarseSolve"] = (
+                                port.eigensolver_complex_coarse_solve
+                            )
                         if pilot := port.pilot_paths.get(port.mode):
                             wave_port_entry["VoltagePath"] = _voltage_path(pilot)
                         wave_ports.append(wave_port_entry)
@@ -1294,15 +1432,33 @@ def generate_palace_config(
 
     # Process impedance boundaries (interface-based or attribute-based)
     impedance_entries = _resolve_impedance_boundaries(impedance_boundaries, groups)
+    if sc_attrs:
+        _check_superconductor_overlap(
+            boundaries,
+            impedance_entries,
+            sc_attrs,
+            moved_to_pec=sc_attrs if sc_as_pec else set(),
+        )
     if impedance_entries:
         boundaries.setdefault("Impedance", []).extend(impedance_entries)
+    # London surface inductance: per square already, so no curve-length
+    # division, and no Crack (see _superconductor). Before WavePortPEC below,
+    # which lists every Impedance attribute.
+    if sc_entries and not sc_as_pec:
+        boundaries.setdefault("Impedance", []).extend(sc_entries)
 
-    # Preserve the default PEC approximation in the numeric port eigenproblem.
-    # Explicit "inherit" keeps its physical Robin terms, including conductor
-    # loss. This policy never changes the 3D problem's boundary conditions.
-    port_boundary = (
-        driven_config.waveport_boundary if driven_config is not None else "pec"
-    )
+    # Driven runs follow set_driven(waveport_boundary=...), "inherit" by
+    # default, also when no DrivenConfig is passed: the port eigenproblem keeps
+    # its physical Robin terms, including conductor loss. Other run types
+    # (eigenmode) have no way to choose, so they keep the PEC approximation
+    # they always had. This policy never changes the 3D problem's boundary
+    # conditions.
+    if driven_config is not None:
+        port_boundary = driven_config.waveport_boundary
+    elif simulation_type == "driven":
+        port_boundary = "inherit"
+    else:
+        port_boundary = "pec"
     if boundaries.get("WavePort") and port_boundary == "pec":
         waveport_pec_attrs: set[int] = set()
         absorbing_entry = boundaries.get("Absorbing")
@@ -1584,6 +1740,7 @@ def write_config(
     mode_postprocessing: dict[str, list[dict[str, object]]] | None = None,
     cross_section_axis: str | None = None,
     magnetostatic_config: MagnetostaticConfig | None = None,
+    superconductors: Mapping[str, SuperconductorConfig] | None = None,
 ) -> Path:
     """Write Palace config.json from a MeshResult.
 
@@ -1596,6 +1753,9 @@ def write_config(
         driven_config: Optional DrivenConfig for frequency sweep settings.
             When provided, material dispersion is evaluated at the center
             frequency of the sweep band.
+            Its ``waveport_boundary`` sets the numeric wave-port policy; a
+            driven run without it uses ``"inherit"``, the ``DrivenConfig``
+            default, and other run types keep the PEC approximation.
         eigenmode_config: Optional EigenmodeConfig for eigenproblems settings
         absorbing_boundary: Whether to add an absorbing boundary on the outer walls
         absorbing_order: Order (1 or 2) of that absorbing boundary condition
@@ -1610,12 +1770,15 @@ def write_config(
             ``None`` (the default) means ``"conductivity"``.
         mode_postprocessing: A boundary-mode run's voltage and impedance paths,
             written as ``Boundaries.Postprocessing``
-        cross_section_axis: Normal axis of a boundary-mode cross-section; the
-            material tensors are written in the frame of its 2D mesh
+        cross_section_axis: Normal axis of a 2D cross-section; the material
+            tensors are written in the frame of its 2D mesh. ``None`` (the
+            default) takes the axis that the mesh was made with.
         resolved_terminals: Electrostatic terminals resolved to nets, for a
             mesh with one physical group per net
         magnetostatic_config: Optional MagnetostaticConfig for the
             magnetostatic problem settings
+        superconductors: Superconducting layers by stack layer name; see
+            :func:`generate_palace_config`
 
     Returns:
         Path to the generated config.json
@@ -1631,6 +1794,8 @@ def write_config(
         raise ValueError(
             "MeshResult has no groups data. Was it generated with write_config=False?"
         )
+    if cross_section_axis is None:
+        cross_section_axis = mesh_result.cross_section_axis
 
     config_path = generate_palace_config(
         groups=mesh_result.groups,
@@ -1660,6 +1825,7 @@ def write_config(
         mode_postprocessing=mode_postprocessing,
         cross_section_axis=cross_section_axis,
         magnetostatic_config=magnetostatic_config,
+        superconductors=superconductors,
     )
 
     # Update the mesh_result with the config path

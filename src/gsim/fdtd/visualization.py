@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
+from gsim.common.viz.gmsh import DEFAULT_COLOR_PALETTE
 from gsim.fdtd.api import PortSource
 from gsim.fdtd.mesh import generate_mesh
 from gsim.fdtd.runtime import RuntimeConfigMixin
@@ -109,7 +110,7 @@ class VisualizationMixin(RuntimeConfigMixin):
                 geometry_tolerance_nm=self.geometry.geometry_tolerance_nm,
                 x_bounds=self.domain.x_bounds,
                 y_bounds=self.domain.y_bounds,
-                z_bounds=self.domain.z_bounds,
+                z_bounds=self.domain.explicit_z_bounds,
                 clip_geometry=self.domain.clip_geometry,
             )
             return plot_mesh_slice(
@@ -139,7 +140,11 @@ class VisualizationMixin(RuntimeConfigMixin):
         position_um: float | None = None,
         show_groups: Sequence[str] | None = None,
         hide_groups: Sequence[str] = (),
+        color_palette: Sequence[str] = DEFAULT_COLOR_PALETTE,
+        group_opacity: float | None = None,
         zoom_to_cursor: bool = True,
+        footer_title: str = "Simulation estimate",
+        cell_count_label: str = "Yee cells",
         height: int = 600,
         use_pdk_styles: bool = False,
     ) -> Any:
@@ -165,7 +170,11 @@ class VisualizationMixin(RuntimeConfigMixin):
                 group_styles=layer_group_styles(self._resolved)
                 if use_pdk_styles
                 else None,
+                color_palette=color_palette,
+                group_opacity=group_opacity,
                 zoom_to_cursor=zoom_to_cursor,
+                footer_title=footer_title,
+                cell_count_label=cell_count_label,
                 cell_size_nm=self.solver.cell_size_nm,
                 pml_cells=self.domain.pml_cells,
                 grid_shape=grid_shape,
@@ -186,7 +195,11 @@ class VisualizationMixin(RuntimeConfigMixin):
         show_mesh: bool = False,
         show_groups: Sequence[str] | None = None,
         hide_groups: Sequence[str] = (),
+        color_palette: Sequence[str] = DEFAULT_COLOR_PALETTE,
+        group_opacity: float | None = None,
         zoom_to_cursor: bool = True,
+        footer_title: str = "Simulation estimate",
+        cell_count_label: str = "Yee cells",
         height: int = 600,
     ) -> Any:
         """Show 3D geometry with PDK color, opacity and visibility defaults.
@@ -201,12 +214,22 @@ class VisualizationMixin(RuntimeConfigMixin):
         Explicit show_groups and
         hide_groups take precedence over PDK visibility, with hide_groups
         taking priority.
+
+        color_palette colors groups without a PDK color and group_opacity sets
+        the opacity of groups without a PDK opacity. By default FDTD keeps its
+        two-color palette and translucent largest material. footer_title and
+        cell_count_label rename the grid-estimate summary without changing its
+        calculation. Every physical group is drawn, including mesh helpers.
         """
         return self._plot_viewer(
             mode="mesh" if show_mesh else "surface",
             show_groups=show_groups,
             hide_groups=hide_groups,
+            color_palette=color_palette,
+            group_opacity=group_opacity,
             zoom_to_cursor=zoom_to_cursor,
+            footer_title=footer_title,
+            cell_count_label=cell_count_label,
             height=height,
             use_pdk_styles=True,
         )
@@ -334,10 +357,18 @@ class VisualizationMixin(RuntimeConfigMixin):
         show_mesh: bool = False,
         show_groups: Sequence[str] | None = None,
         hide_groups: Sequence[str] = (),
+        color_palette: Sequence[str] = DEFAULT_COLOR_PALETTE,
+        group_opacity: float | None = None,
         zoom_to_cursor: bool = True,
+        footer_title: str = "Simulation estimate",
+        cell_count_label: str = "Yee cells",
         height: int = 600,
     ) -> Any:
-        """Show the legacy interactive cross-section with a movable slice plane."""
+        """Show the legacy interactive cross-section with a movable slice plane.
+
+        ``color_palette``, ``group_opacity``, ``footer_title`` and
+        ``cell_count_label`` have the meaning they have in :meth:`plot_3d`.
+        """
         validate_slice(axis, position_um)
         return self._plot_viewer(
             mode="mesh_slice" if show_mesh else "slice",
@@ -345,7 +376,11 @@ class VisualizationMixin(RuntimeConfigMixin):
             position_um=position_um,
             show_groups=show_groups,
             hide_groups=hide_groups,
+            color_palette=color_palette,
+            group_opacity=group_opacity,
             zoom_to_cursor=zoom_to_cursor,
+            footer_title=footer_title,
+            cell_count_label=cell_count_label,
             height=height,
         )
 
@@ -356,11 +391,18 @@ class VisualizationMixin(RuntimeConfigMixin):
         if position_um is not None or self._resolved is None:
             return position_um
         axis_index = {"x": 0, "y": 1, "z": 2}[axis]
-        explicit_bounds = getattr(self.domain, f"{axis}_bounds")
-        lower, upper = (
-            getattr(self.resolved, "layout_bounds", None) or self.resolved.bounds
+        resolved = self.resolved
+        port_z_bounds = getattr(resolved, "port_z_bounds", None)
+        if axis == "z" and port_z_bounds is not None:
+            lower_z, upper_z = port_z_bounds
+            return (lower_z + upper_z) / 2
+        explicit_bounds = (
+            self.domain.explicit_z_bounds
+            if axis == "z"
+            else getattr(self.domain, f"{axis}_bounds")
         )
-        clipped_axes = getattr(self.resolved, "clipped_layers", {}).values()
+        lower, upper = getattr(resolved, "layout_bounds", None) or resolved.bounds
+        clipped_axes = getattr(resolved, "clipped_layers", {}).values()
         if (
             explicit_bounds is not None
             and self.domain.clip_geometry

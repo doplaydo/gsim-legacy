@@ -50,6 +50,42 @@ def fake_get_stack(monkeypatch):
     return calls
 
 
+def test_an_override_reaches_the_only_name_that_differs_in_case():
+    """A layer reads its metal by the stack's own spelling, here ``aluminum``."""
+    stack = _prebuilt_stack()
+    metal = MaterialConfig.conductor(conductivity=1e7)
+
+    _resolve_layer_stack(stack, {"_prebuilt": True}, {"ALUMINUM": metal})
+
+    assert stack.materials["aluminum"] == metal.to_dict()
+    assert stack.materials["ALUMINUM"] == metal.to_dict()
+    assert stack.materials["sio2"] == {"type": "dielectric", "permittivity": 3.9}
+
+
+def test_an_exact_name_keeps_the_other_spellings_apart():
+    stack = _prebuilt_stack()
+    stack.materials["Aluminum"] = {"type": "conductor", "conductivity": 3.5e7}
+    lower = MaterialConfig.conductor(conductivity=1e7)
+
+    _resolve_layer_stack(stack, {"_prebuilt": True}, {"aluminum": lower})
+
+    assert stack.materials["aluminum"] == lower.to_dict()
+    assert stack.materials["Aluminum"]["conductivity"] == 3.5e7
+
+
+def test_overrides_in_two_spellings_do_not_replace_each_other():
+    stack = _prebuilt_stack()
+    lower = MaterialConfig.conductor(conductivity=1e7)
+    upper = MaterialConfig.conductor(conductivity=2e7)
+
+    _resolve_layer_stack(
+        stack, {"_prebuilt": True}, {"aluminum": lower, "ALUMINUM": upper}
+    )
+
+    assert stack.materials["aluminum"] == lower.to_dict()
+    assert stack.materials["ALUMINUM"] == upper.to_dict()
+
+
 def test_prebuilt_stack_gets_material_overrides_in_place(overrides):
     """F4: a prebuilt stack comes back as the same object, with overrides written in."""
     stack = _prebuilt_stack()

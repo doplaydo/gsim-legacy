@@ -230,7 +230,10 @@ sim.domain(
 Explicit axis padding is measured from the resolved geometry bounds. Without
 `padding_z`, automatic Z sizing uses the PDK background stack when present,
 otherwise the shared padding. The shared fallback retains automatic guided-port
-alignment. Explicit axis padding must be zero on a side containing a guided
+alignment. If a blanket film extends past an automatic guided-port face and
+the port lies on the patterned geometry's edge, the film fills up to the port
+plane. Layout annotations can therefore extend past that face without moving
+it. Explicit axis padding must be zero on a side containing a guided
 port: waveguide extensions into padding are not currently supported, and a
 nonzero value on that side raises an error. For a bend with an input on the
 negative X face and an output on the positive Y face, use
@@ -258,6 +261,30 @@ sim.domain(
     clip_geometry=True,
 )
 ```
+
+### Port-based Z sizing
+
+Use `PortZBounds` to fit the physical Z domain to the lowest and
+highest edges of the guided port cross-sections, with the same clearance
+on both sides.
+
+```python
+from gsim import fdtd
+
+sim.domain(z_bounds=fdtd.PortZBounds(margin_um=1.5))
+sim.geometry(component=component)
+```
+
+Choose a numeric `(lower, upper)` tuple for a fixed Z window or `None`
+for the default Z sizing. Use `padding_z` only when `z_bounds` is unset.
+Saved domain settings represent a port-based window as
+`{"mode": "ports", "margin_um": 1.5}` for `z_bounds`.
+
+The inferred window clips material geometry in Z before material-card lookup.
+Selecting `PortZBounds` enables Z clipping. Use explicit Z bounds for layouts
+with free-space ports or without guided ports, or when the domain needs to
+include material beyond the port cross-sections. The solver adds PML outside
+the inferred physical bounds.
 
 ## Background default in 0.10.0
 
@@ -352,6 +379,7 @@ largest volumetric group and then the ports.
 sim.plot_3d()                                   # solid interactive geometry
 sim.plot_3d(show_mesh=True)                     # add Gmsh surface edges
 sim.plot_3d(zoom_to_cursor=False)               # zoom toward the view center
+sim.plot_3d(color_palette=("#ff9d9d", "#0ff"), group_opacity=0.7)
 sim.plot_2d_interactive(axis="z", position_um=0.11)  # movable cross-section
 viewer = sim.plot_2d_interactive(show_mesh=True)     # add transfer-mesh edges
 viewer.save("mesh.html")
@@ -390,10 +418,20 @@ Zooming moves toward the pointer by default; set `zoom_to_cursor=False` to zoom
 toward the view center instead. The same choice is available in the viewer's
 **Zoom toward** controls.
 
+FDTD retains its original two-color palette and opacity behavior by default.
+Pass an ordered `color_palette` and a uniform `group_opacity` from 0 to 1 to
+customize physical-group rendering. A PDK color or opacity for a layer still
+takes precedence over these two arguments. Every physical group is drawn,
+including mesh helper and material-interface groups, and `show_groups` and
+`hide_groups` match group names exactly. The Palace viewer filters internal
+groups and matches by substring instead.
+
 The viewer also summarizes the physical domain, estimated Yee-grid dimensions
 and total cell count (including PML). Grid counts use the same Python calculation
-as `metadata.json`, preserving its rounding and per-axis alignment. These values are estimates; the solver
-backend is authoritative when it constructs the final grid.
+as `metadata.json`, preserving its rounding and per-axis alignment. These values
+are estimates; the solver backend is authoritative when it constructs the final
+grid. Customize the footer heading and count label (default "Yee cells") with
+`footer_title` and `cell_count_label`.
 
 ### 2D plotting migration (0.10.0)
 
@@ -433,10 +471,80 @@ The selector is also available as `fdtd.ModeSelection`. `te_like` and `tm_like`
 select the first candidate with the requested polarization; those selectors
 require a transverse `te_axis` and can set `num_candidate_modes` and
 `min_polarization_fraction`. With no selector, the fundamental mode is used.
-The implicit guided-port monitors use the same selection as the source.
+Unless `port_modes` says otherwise (next section), the implicit guided-port
+monitors use the same selection as the source.
 `te_axis` is a global coordinate axis and must be transverse to every guided
 port. Components with both x-normal and y-normal ports, such as a 90-degree
 bend, require `te_axis="z"`. Vertical fiber monitors do not use this selector.
+
+The 2D eigenmode window of each guided port is the port box expanded on both
+transverse sides by `window_padding_wavelengths` wavelengths (solver default
+1.5). Raise it for weakly confined modes whose evanescent tail the default
+window cuts off. The solver clamps the padding to between 8 and 64 cells per
+side and to the non-PML interior, so values that need more than 64 cells have no
+further effect. A larger window increases the estimated monitor memory. The
+setting is allowed with every `kind`; to change only the padding, keep the
+fundamental mode explicitly:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "fundamental", "window_padding_wavelengths": 3.0},
+)
+```
+
+### Reading a different mode at an output port
+
+To measure mode conversion, inject one mode at the source port and read another
+at an output port. `port_modes`, on every source type, maps a guided port name
+to the mode that port reads. This injects TE at `o1` and reads TM at `o2`:
+
+```python
+sim.source(
+    port="o1",
+    mode={"kind": "te_like", "te_axis": "y"},
+    port_modes={"o2": {"kind": "tm_like", "te_axis": "y"}},
+)
+```
+
+With a Gaussian beam at a vertical port (a fiber), or any other source that
+selects no guided mode, the output ports read the fundamental mode unless
+`port_modes` names them. This launches from the fiber at `o2` and reads TM at
+the waveguide port `o1`:
+
+```python
+sim.source(port="o2", port_modes={"o1": {"kind": "tm_like", "te_axis": "y"}})
+```
+
+`te_axis` is the direction of the TE-like mode's electric field. For a strip
+waveguide in the chip plane, TE has its field across the guide in the plane:
+`"y"` for ports facing x, `"x"` for ports facing y. `te_axis="z"` names the
+mode with a vertical field, which is the TM-like one of a strip waveguide.
+The [polarization example](../nbs/fdtd_grating_coupler_polarization.md) launches
+a fiber beam at a grating coupler and plots the TE and TM readings together.
+
+`write()` stores the selection as `geometry.ports.<name>.mode` in `config.json`.
+Ports not listed keep reading the source's mode, and a configuration without
+`port_modes` is written exactly as before. Each entry is a complete
+`ModeSelection`, so a `te_like` or `tm_like` entry always gives its own
+`te_axis`. That axis only has to be transverse to the port it is set for,
+unlike the source's `te_axis`, which must be transverse to every guided port.
+
+`write()` and `run()` raise `FDTDConfigError` when a listed port is not on the
+component or is a vertical port, and when a
+`te_axis` lies along the port's normal.
+
+The solver starts a port's selection from the source's and replaces the fields
+the port entry sets, so a field the entry leaves unset, such as
+`num_candidate_modes`, is inherited from the source selection.
+
+Result keys stay `S(receive,source)` and do not record modes: with the example
+above, `result.s_parameters["S(o2,o1)"]` is the TE to TM transmission, and
+`S(o1,o1)` is still read in the source's TE mode. Keep that in mind when
+assembling several runs with `fdtd.s_matrix`, which has one entry per port pair
+and cannot tell the mode settings of the runs apart.
+
+### Other source types
 
 Replace `sim.source` to use another physical source:
 
@@ -794,9 +902,25 @@ coarse to unwrap phase, this check can stay silent even when the sign is wrong, 
 Phases are referenced where the solver's port monitors sit, and gsim does not de-embed them. The `z0` argument of
 `write_touchstone` only fills the file header, because the S-parameters are normalized per mode.
 
+## Dry runs and the source mode
+
+`sim.run(dry_run=True)` asks the solver for the grid and the mode it injects, without time stepping. The result has
+`dry_run=True`, no S-parameters or monitors, and a
+[`SourceModeResult`][gsim.fdtd.SourceModeResult] in `result.source_mode` for an eigenmode source.
+
+```python
+preview = sim.run(dry_run=True)
+preview.source_mode.plot()
+```
+
+A dry run writes `run.dry_run = true` into `config.json`, so it has its own cache key. `check_cache=True` can only
+reuse another dry run, and a full run never reuses a dry run. If the cloud solver does not support dry runs yet,
+`run` raises a `RuntimeError` instead of returning a result that did time stepping.
+
 ## API reference
 
 - [`Simulation`][gsim.fdtd.Simulation]
+- [`SourceModeResult`][gsim.fdtd.SourceModeResult]
 - [`PortSource`][gsim.fdtd.PortSource]
 - [`DipoleSource`][gsim.fdtd.DipoleSource]
 - [`LineCurrentSource`][gsim.fdtd.LineCurrentSource]

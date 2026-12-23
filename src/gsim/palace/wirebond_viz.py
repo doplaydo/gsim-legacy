@@ -37,6 +37,7 @@ _MATERIAL_COLORS: dict[str, str] = {
 
 
 def _resolve_preview_wirebonds(sim: Any) -> list[ResolvedWirebond]:
+    """The wirebonds of a simulation, placed on its stack."""
     configs = list(getattr(sim, "_wirebonds", []))
     if not configs:
         raise ValueError(
@@ -53,6 +54,7 @@ def _resolve_preview_wirebonds(sim: Any) -> list[ResolvedWirebond]:
 
 
 def _material_color(material: str) -> str:
+    """Color for a material name, gold when it is not known."""
     key = material.lower().strip()
     if key in _MATERIAL_COLORS:
         return _MATERIAL_COLORS[key]
@@ -63,18 +65,21 @@ def _material_color(material: str) -> str:
 
 
 def _pv_faces(faces: np.ndarray) -> np.ndarray:
+    """Face array in the flat layout of PyVista, each face after its size."""
     return np.column_stack(
         [np.full(len(faces), faces.shape[1], dtype=np.int64), faces]
     ).ravel()
 
 
 def _polydata(vertices: np.ndarray, faces: np.ndarray) -> Any:
+    """PyVista surface from vertices and faces."""
     import pyvista as pv
 
     return pv.PolyData(np.asarray(vertices, dtype=float), _pv_faces(faces))
 
 
 def _polydata_to_triangles(mesh: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Points and triangles of a PyVista surface."""
     triangulated = mesh.triangulate()
     points = np.asarray(triangulated.points, dtype=float)
     faces = np.asarray(triangulated.faces, dtype=np.int64)
@@ -93,6 +98,7 @@ def _layout_pv_meshes(
     component: Component | None,
     stack: LayerStack,
 ) -> dict[str, list[Any]]:
+    """Prisms of the drawn conductors as PyVista meshes, by layer."""
     if component is None:
         return {}
     from shapely import Polygon  # type: ignore[import-untyped]
@@ -148,6 +154,7 @@ def _dielectric_boxes(
     component: Component | None,
     stack: LayerStack,
 ) -> list[tuple[str, Any]]:
+    """Boxes of the bulk dielectrics over the layout, with their material."""
     if component is None:
         return []
     import pyvista as pv
@@ -185,6 +192,7 @@ def _wirebond_entries(
     bend_resolution: int,
     circle_segments: int,
 ) -> list[tuple[str, ResolvedWirebond, np.ndarray, np.ndarray, str]]:
+    """Name, wirebond, vertices, faces and color of each preview surface."""
     entries = []
     for wirebond in resolved:
         vertices, faces = wirebond_surface_mesh(
@@ -486,6 +494,7 @@ def export_gmsh_geometry(
 
 
 def _hex_to_rgba(color: str, alpha: int = 255) -> list[int]:
+    """RGBA values of a six-digit hex color, gold when it is not one."""
     value = color.lstrip("#")
     if len(value) != 6:
         return [212, 160, 23, alpha]

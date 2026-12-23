@@ -463,6 +463,38 @@ def test_electrostatic_wirebond_terminal_assignment(tmp_path):
     )
 
 
+def test_a_wire_that_enters_its_pad_leaves_no_face_without_a_volume(tmp_path):
+    # The piece of the pad face inside the wire has no saved tetrahedron beside
+    # it, and Palace refuses a mesh with such a face.
+    sim = DrivenSim()
+    sim.set_output_dir(tmp_path)
+    sim.set_geometry(_pads_component())
+    sim.set_stack(_stack())
+    sim.set_airbox(margin_x=100, margin_y=100, z_above=200, z_below=0)
+    sim.add_wirebond(
+        "p1",
+        "p2",
+        height=80.0,
+        profile="jedec4",
+        conductor_model="surface_impedance",
+        embed_depth=0.5,
+    )
+    sim.mesh(refined_mesh_size=6, max_mesh_size=40)
+    mesh = meshio.read(str(tmp_path / "palace.msh"))
+    faces = {
+        tuple(sorted(int(tet[i]) for i in corners))
+        for tet in mesh.cells_dict["tetra"]
+        for corners in ((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))
+    }
+    alone = [
+        tri
+        for tri in mesh.cells_dict["triangle"]
+        if tuple(sorted(int(node) for node in tri)) not in faces
+    ]
+    assert not alone
+    assert "wirebond_0" in sim.mesh_groups["wirebond_surfaces"]
+
+
 def test_driven_sim_add_wirebond_passes_to_mesh(tmp_path):
     component = _pads_component()
     sim = DrivenSim()

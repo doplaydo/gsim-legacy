@@ -51,6 +51,7 @@ The configurable multigrid and error estimator controls live under `sim.solver.l
 | `estimator_tolerance` | automatic: `1e-2` with AMR off, Palace's `1e-6` with AMR on | PCG tolerance of the error estimator (the AMR indicator). |
 | `estimator_max_iterations` | automatic: Palace's `10000` | `0` skips the projection solve; the indicator is then meaningless, and with AMR on gsim warns; pass `estimator_disabled=True` to [`validate_solution`](../palace-validation.md). |
 | `estimator_mg` | automatic: Palace's `False` | Multigrid preconditioner for the estimator; costs memory; worth it at field order 1. |
+| `initial_guess` | Palace default | `False` starts each solve from zero. `None` retains Palace's default. |
 
 The three estimator settings default to `None`, which means automatic: gsim
 chooses their values by AMR state when it writes `config.json`. AMR is on when
@@ -117,18 +118,18 @@ magnetostatic = pa.MagnetostaticSim()
 magnetostatic.solver.magnetostatic.save_fields = 1
 ```
 
-All five share twelve controls: `order`, `device`, and
+All five share thirteen controls: `order`, `device`, and
 `linear.{solver_type, preconditioner, tolerance, max_iterations, mg_max_levels,
 pc_mat_real, complex_coarse_solve, estimator_tolerance, estimator_max_iterations,
-estimator_mg}`.
+estimator_mg, initial_guess}`.
 
 | Simulation | Problem group | Problem settings | Total settings |
 | --- | --- | --- | --- |
-| DrivenSim | `solver.driven` | 13 | 25 |
-| EigenmodeSim | `solver.eigenmode` | 8 | 20 |
-| ElectrostaticSim | `solver.electrostatic` | 1 | 13 |
-| BoundaryModeSim | `solver.boundary_mode` | 7 | 19 |
-| MagnetostaticSim | `solver.magnetostatic` | 1 | 13 |
+| DrivenSim | `solver.driven` | 13 | 26 |
+| EigenmodeSim | `solver.eigenmode` | 8 | 21 |
+| ElectrostaticSim | `solver.electrostatic` | 1 | 14 |
+| BoundaryModeSim | `solver.boundary_mode` | 7 | 20 |
+| MagnetostaticSim | `solver.magnetostatic` | 1 | 14 |
 
 `sim.set_solver(...)` replaces the common controls using the same defaults as
 the simulation constructor, including its linear tolerance, while preserving the problem-specific settings. Assign individual
@@ -299,19 +300,37 @@ provenance checks.
 
 ## Numeric wave-port boundaries
 
-The default `waveport_boundary="pec"` approximates finite conductivity, impedance
-and absorbing boundaries as PEC **inside the port eigenproblem**. Choose
-`"inherit"` to retain those physical conditions when solving the port mode:
+The default `waveport_boundary="inherit"` keeps finite conductivity, impedance
+and absorbing boundaries in the port eigenproblem, so the port mode carries the
+same loss as the 3D line. Choose `"pec"` to approximate those boundaries as PEC
+**inside the port eigenproblem**:
 
 ```python
 from gsim.palace import DrivenSim
 
 sim = DrivenSim()
-sim.set_driven(f=50e9, waveport_boundary="inherit")
+sim.set_driven(f=50e9, waveport_boundary="pec")
 # After geometry/ports are configured and the mesh is generated:
 # config = json.loads(sim.write_config().read_text())
-# "WavePortPEC" not in config["Boundaries"]
+# config["Boundaries"]["WavePortPEC"] lists those attributes
 ```
+
+**Changed in gsim 0.11.0.** Before 0.11.0 the default was `"pec"`. With a lossy
+3D line, a PEC port mode is a small impedance mismatch at each port: on the CPW
+wave-port example it raised the largest reflection over the band to −35 dB,
+against −42 dB with the lossy port solve, while transmission agreed to 0.002 dB (measurements in
+[Wave ports in Palace](../palace_wave_ports.md#4-the-port-eigenproblem-waveport_boundary)).
+Driven wave-port runs with conductivity, impedance or absorbing boundaries are
+affected: their S-parameters, mostly the reflections, change slightly, the
+port solve takes longer (about twice the run time on that example), and their
+configuration differs, so earlier cached cloud results are not reused. To keep
+the old behaviour, pass `waveport_boundary="pec"` to `set_driven()`. Saved
+driven settings that store `"pec"` keep it; saved driven settings written
+before the option existed have no `waveport_boundary` key and now load as
+`"inherit"`, so add `"waveport_boundary": "pec"` to them to keep the old
+results. A driven `write_config()` call without a `DrivenConfig` also uses
+`"inherit"`. Eigenmode runs with wave ports have no driven settings and keep
+the PEC approximation.
 
 Only the generated `Boundaries.WavePortPEC` override changes. The physical 3D
 conductivity, impedance and absorbing boundaries remain identical. Lumped ports
@@ -321,7 +340,7 @@ port fields and solver convergence for the chosen Palace runtime.
 
 The policies differ only when absorbing, conductivity or impedance boundaries
 exist; without these Robin terms, both omit `WavePortPEC`. A later `set_driven()`
-call rebuilds the driven settings, so repeat `waveport_boundary="inherit"` when
+call rebuilds the driven settings, so repeat `waveport_boundary="pec"` when
 updating other sweep options if you want to retain it.
 
 With wave ports, `DrivenSim` makes the outer wall of the 3D domain PEC
@@ -341,6 +360,53 @@ setting writes, and the other wave-port options are on
 
 Material override precedence is separate; see [PR #277](https://github.com/gdsfactory/gsim/pull/277).
 
+## Superconducting layers
+
+`set_superconductor(layer, london_depth=..., thickness=None)` makes a conductor layer superconducting. Lengths are in um. `write_config()`
+then writes a lossless `Boundaries.Impedance` entry with the London surface inductance `Ls` (H per square) on the layer's surfaces, in
+place of its `Conductivity` or `PEC` entry. It applies to driven, eigenmode and boundary-mode simulations; electrostatic and
+magnetostatic ones refuse it. `thickness` defaults to the thickness of the layer in the stack, and a layer with zero thickness in the
+stack needs it. gsim has no table of London depths: use a value from a cited source. The depth in the example is only illustrative.
+
+```python
+import json
+from pathlib import Path
+
+import gdsfactory as gf
+from gsim.palace import DrivenSim
+
+gf.gpdk.PDK.activate()
+layer = gf.gpdk.LAYER.M1
+line = gf.Component()
+for y, width in ((0.0, 10.0), (31.0, 40.0), (-31.0, 40.0)):  # signal, two grounds (gap 6 um)
+    strip = line << gf.c.rectangle((300, width), centered=True, layer=layer)
+    strip.move((0, y))
+for name, x, orientation in (("o1", -150, 180), ("o2", 150, 0)):
+    line.add_port(name=name, center=(x, 0), width=10, orientation=orientation, port_type="electrical", layer=layer)
+
+sim = DrivenSim()
+sim.set_output_dir("superconducting-cpw")
+sim.set_geometry(line)
+sim.set_stack(substrate_thickness=2.0)
+sim.set_airbox(margin_x=0, margin_y=50.0, z_above=100.0, z_below=100.0)
+sim.add_cpw_port("o1", layer="metal1", s_width=10, gap_width=6, length=5.0)
+sim.add_cpw_port("o2", layer="metal1", s_width=10, gap_width=6, length=5.0)
+sim.set_driven(fmin=1e9, fmax=100e9, num_points=5)
+sim.set_superconductor("metal1", london_depth=0.1)  # lambda = 0.1 um, thickness from the stack
+sim.mesh(preset="coarse")
+config = json.loads(Path(sim.write_config()).read_text())  # nothing is solved or submitted
+print(config["Boundaries"]["Impedance"])  # one entry per face group, "Ls" in H per square
+```
+
+The value depends on how the layer is meshed: a planar sheet (`planar_conductors=True`) gets `mu0 (lambda / 2) coth(t / 2 lambda)`, each
+face of a 3D shell or of a 2D boundary-mode conductor gets `mu0 lambda coth(t / 2 lambda)`. Use the sheet for a film no thicker than
+lambda and the shell for a film at least 4 lambda thick; in between, neither is validated. `sim.superconductors.pop("metal1")` makes the
+layer normal metal again. The derivation, the comparison with a quasi-static London reference, the interaction with wave ports and
+what was not verified are on [Conductor models in Palace](../palace_conductors.md#superconducting-layers-london-penetration-depth).
+The same page lists the cloud runs that check the values against Palace.
+
+- [`SuperconductorConfig`][gsim.palace.SuperconductorConfig]
+
 ## Result validation
 
 - [`validation`][gsim.palace.validation]
@@ -352,6 +418,45 @@ Material override precedence is separate; see [PR #277](https://github.com/gdsfa
 - [`ElectrostaticSim`][gsim.palace.ElectrostaticSim]
 - [`BoundaryModeSim`][gsim.palace.BoundaryModeSim]
 - [`MagnetostaticSim`][gsim.palace.MagnetostaticSim]
+
+## Setup visualization
+
+Palace meshes can be viewed with the shared, notebook-friendly Three.js
+viewer. Every simulation class has `plot_3d()` for this viewer. The existing
+`plot_mesh()` method remains available for PyVista rendering.
+
+```python
+sim.mesh()
+sim.plot_3d()                    # generic-PDK colors, 65% opacity
+sim.plot_3d(show_mesh=True)      # add mesh edges
+sim.plot_3d(color_palette=("#ff9d9d", "#0ff"), group_opacity=0.4)
+sim.plot_3d(show_groups=["metal", "P"])  # names that contain the text
+```
+
+Palace uses white for ports, assigns the unique generic-PDK layer colors to
+other groups in their defined order, and renders every physical group
+semi-transparently by default. Pass an ordered `color_palette` and a uniform
+`group_opacity` from 0 to 1 to override the palette and opacity. The viewer
+places the mesh in micrometers, the unit of the Palace mesh file.
+
+`show_groups` and `hide_groups` take name patterns. A group matches when its
+name contains the pattern, as in `plot_mesh(show_groups=...)`. An empty
+`show_groups` shows every group. Autogenerated material interfaces and mesh
+helper groups are left out unless `include_internal_groups=True`; they start
+hidden even then.
+
+The footer reports the exact number of highest-dimensional finite elements in
+the Gmsh file. Its heading and count label can be customized with
+`footer_title` and `cell_count_label`.
+
+## Resource estimate
+
+Peak memory and solve time of a driven or eigenmode run, from the generated mesh and `config.json`, before you submit.
+See [Estimate memory and time before you submit](../getting_started_palace.md#estimate-memory-and-time-before-you-submit)
+for what it covers and how accurate it is.
+
+- [`estimate_resources`][gsim.palace.estimate_resources]
+- [`ResourceEstimate`][gsim.palace.ResourceEstimate]
 
 ## Floquet eigenmodes
 
@@ -385,6 +490,41 @@ config generation also support `z` for supplied mesh metadata.
 argument and frequency-based length estimate are removed. Old mesh results without translation metadata must be regenerated.
 
 ## Electrostatic terminals
+
+Static dataset runs can retain the solver log and read convergence for each
+terminal separately from the auxiliary error-estimator solve:
+
+```python
+from pathlib import Path
+
+from gsim.palace.results import load_static_solver_metrics
+
+sim.solver.linear.initial_guess = False
+sim.write_config()  # run_local() reuses the exported config.json
+sim.run_local(log_path="run/solver.log", verbose=False)
+metrics = load_static_solver_metrics(Path("run/solver.log").read_text())
+```
+
+`log_path` is resolved against the current working directory, not the simulation
+directory, and the file is written as UTF-8. The parser reads electrostatic
+logs; magnetostatic excitations are rejected
+because their estimator solves have no separating marker, and a log with no
+indexed electrostatic solve raises `ValueError` instead of returning an empty list. The log needs Palace's
+per-iteration residual output, which `Problem.Verbose = 3` in the generated
+config provides. Each metric contains
+the terminal index, initial and final residual norms, their ratio, and the
+iteration count. Repeated indices retain the mesh-pass order. The ratio is a
+linear convergence measure, not a capacitance error bound. Without a zero
+initial guess it need not be relative to the right-hand side.
+
+The existing Gmsh pipeline supports zero-thickness conductor sheets. Use
+`sim.mesh(planar_conductors=True)` to flatten finite-thickness conductors too.
+Disconnected electrodes on one layer remain separate nets, and unassigned
+conductors, including a surrounding ground frame with holes, can stay grounded.
+
+Background substrate boxes follow the component footprint. An airbox margin
+expands air only. If the substrate should extend beyond the metal, include its
+outline on a dielectric layer declared in the stack.
 
 An `ElectrostaticSim` terminal selects conductors by connected net, by region or by
 layer. A net is the metal that touches on one layer plus the metal that vias join on
@@ -444,6 +584,52 @@ cap.pairs()  # every pair and every terminal-to-ground value, as a table
 - **Reading the results.** `cap.between(a, b)` is the capacitance between two
   electrodes and `cap.to_ground(a)` the one to ground; `cap.pairs()` lists both kinds
   apart. If no conductor is grounded, `to_ground` comes out near zero.
+
+### Capacitance of a uniform line from a 2D section
+
+For a uniform line, select an x or y plane before meshing. gsim then solves a 2D
+electrostatic problem on the cut, with the same stack and the same net terminals:
+
+```python
+sim.set_cross_section("x=2")  # or "y=2"; window=(h0, h1) and window_z=(z0, z1) clip it
+sim.mesh(planar_conductors=True, refined_mesh_size=0.4, max_mesh_size=20.0)
+cap = sim.load_capacitance(sim.run())
+farad_for_1um = cap.between("T1", "T2")  # F for 1 um of line
+farad_per_m = farad_for_1um / 1e-6  # F/m
+```
+
+- **Unit.** The config of a section sets the mesh unit to 1 um (`Model.L0 = 1e-6`,
+  `Model.Lc = 1`), so every value that `load_capacitance` returns is in F for
+  1 um of line. Divide by `1e-6` (that is, multiply by 1e6) to get F/m. Multiply the
+  F/m value by the length of the line in m to get its capacitance. The end effects of
+  a finite line are not in this value.
+- **Mesh.** The charge piles up at the edges of a sheet, so the capacitance comes out
+  high on a coarse mesh. For two 4 um strips with a 4 um gap in air, the result is
+  4.1 % above the closed form with `refined_mesh_size=0.2` and order 2, and 0.4 %
+  above it with `0.05` and order 3.
+- **Terminals follow the layout.** Terminals select nets of the full layout, as in 3D.
+  A net that the cut shows as several separate pieces is still one terminal and one
+  physical group. A conductor that is in no terminal follows
+  `set_unassigned_conductors`: grounded by default, or, with `"floating"`, an extra
+  terminal named after its net that `load_capacitance` eliminates.
+- **Conductors.** Sheets (zero thickness) work, also at different heights.
+  Finite-thickness conductors need `planar_conductors=True` and are flattened to
+  sheets at their lower face. Vias raise a `ValueError`.
+- **Window.** `window` (in-plane) and `window_z` (vertical) set the meshed domain
+  exactly. Every terminal must keep a conductor inside it, or `write_config()` raises
+  that the terminal has no surfaces. A sheet that lies on the edge of the window
+  raises a `ValueError` about boundary elements in two groups; keep `window_z` clear
+  of the heights of the sheets.
+- **Refused.** Superconducting layers (`set_superconductor` raises, and a layer put in
+  `sim.superconductors` by hand makes `write_config()` raise), symmetry planes,
+  periodic axes, PEC blocks, `mesh_grading` and `reuse_mesh` with a section.
+- **Resource estimate.** There is no fit for the electrostatic problem, 2D or 3D, so
+  `sim.estimate_resources()` returns an estimate with `available=False` and the reason.
+  The DOF figures that `print_mesh_stats()` prints count the triangles of the 2D mesh,
+  not its line and point elements.
+- **Solver log.** The config of a section writes the same `Problem.Verbose` as a 3D
+  run, so `load_static_solver_metrics` reads its log as shown above. The parser has
+  been checked against the log of a 3D run only.
 
 ## Capacitance
 
@@ -510,7 +696,8 @@ assert not inductance.problems()
   cancels the first-order wall error. An absorbing wall is refused, since Palace
   ignores it in a magnetostatic solve.
 - **Airbox and mesh.** Keep every airbox extent (`margin_x`, `margin_y`, `z_above`,
-  `z_below`) at least as large as the larger lateral side of the meshed conductors;
+  `z_below`) at least as large as the larger lateral side of the meshed conductors
+  (for a `(low, high)` margin, each side);
   marker layers that are not meshed do not count. `validate_config()` warns
   otherwise. Set `refined_mesh_size` to at most half the trace width, or pass
   `auto_size=True`, and keep `max_mesh_size` coarse in the large airbox. `fmax` has no
@@ -760,7 +947,11 @@ for port in ("o1", "o2"):
 ```
 
 The receiver copies the source's geometry, stack, airbox, PEC blocks, symmetry
-plane and port declarations. A port it declares itself, with the source's
+plane and port declarations. It also takes the source's superconducting layers
+(`set_superconductor`) as independent copies, like the material overrides; a
+different setting of its own is replaced, with a logged warning. They are not a
+mesh input, so changing them afterwards on either simulation never raises the
+mesh-changed error. A port it declares itself, with the source's
 geometry, keeps its own excitation, impedance and R/L/C; the other ports keep
 the source's settings but are not excited, whatever the source excites. A
 driven receiver needs at least one port it excites itself, declared with

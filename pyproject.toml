@@ -1,6 +1,6 @@
 [project]
 name = "gsim"
-version = "0.10.0"
+version = "0.12.1"
 description = "Electromagnetic simulation for photonics and electronics, powered by GDSFactory."
 readme = "README.md"
 requires-python = "~=3.12.0"
@@ -14,7 +14,9 @@ classifiers = [
 dependencies = [
   "gdsfactory>=9,<10",
   "gdsfactoryplus>=1.8.20,<3",
-  "gmsh",
+  # gmsh 5 writes MSH 4.2 unless told otherwise, which meshio 5.3 cannot read.
+  # femwell writes its meshes with the default format.
+  "gmsh<5",
   "httpx>=0.28.0",
   "meshio>=5.0.0",
   "nbformat>=4.2.0",
@@ -41,6 +43,15 @@ dependencies = [
 femwell = [
   "femwell>=0.1.11",
   "scikit-fem>=8.0.0",
+]
+gfem = [
+  "gfem>=0.2.0",
+]
+# Quantum PDK (qpdk) used by the nbs/palace_qpdk_*.ipynb and
+# nbs/palace_transmon.ipynb notebooks. The docs workflow installs this extra,
+# so the published notebook output comes from the same qpdk series users get.
+qpdk = [
+  "qpdk>=0.4,<0.5",
 ]
 # DEVSIM charge-transport backend (gsim.tcad). scipy-openblas32 gives DEVSIM
 # a BLAS/LAPACK on Linux, Windows and macOS: without it a plain pip install has
@@ -234,13 +245,14 @@ reportMissingImports = "none"
 reportMissingTypeStubs = "none"
 
 [tool.pytest.ini_options]
-addopts = "--tb=short -m 'not cloud and not meep_local and not tcad_local and not palace_local'"
+addopts = "--tb=short -m 'not cloud and not meep_local and not tcad_local and not palace_local and not gfem_local'"
 markers = [
   "palace_local: tests running the Palace binary locally (deselected by default; run with `pytest -m palace_local`)",
   "cloud: tests that submit jobs to GDSFactory+ cloud servers (deselected by default; run with `pytest -m cloud`)",
   "sim_smoke_test: smallest cloud sims (one per solver) run automatically per-PR; run with `pytest -m sim_smoke_test`",
   "meep_local: tests requiring a local MEEP installation (deselected by default; run with `pytest -m meep_local`)",
   "tcad_local: tests requiring a local DEVSIM installation (deselected by default; run with `pytest -m tcad_local`)",
+  "gfem_local: tests running real gfem solves locally (deselected by default; run with `pytest -m gfem_local`)",
 ]
 norecursedirs = ["scripts"]
 testpaths = ["tests"]
@@ -346,7 +358,8 @@ select = ["ALL"]
 convention = "google"
 
 [tool.setuptools.package-data]
-"gsim.fdtd" = ["assets/*.html"]
+"gsim.common.viz" = ["assets/*.html"]
+"gsim.palace" = ["data/*.json"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

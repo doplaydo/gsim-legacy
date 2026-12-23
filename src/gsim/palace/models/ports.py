@@ -340,6 +340,8 @@ class WavePortConfig(BaseModel):
         z_margin: Margin to extend port geometry in z-direction (um)
         max_size: If True, set z_margin and lateral_margin to
         fill the full simulation domain
+        full_height: If True, span the full simulation domain in z while
+        keeping the lateral extent set by lateral_margin
         mode: Mode number to excite
         offset: De-embedding distance in um
         excited: Whether this port is excited
@@ -358,6 +360,14 @@ class WavePortConfig(BaseModel):
             its own default (max(2 x Mode, Mode + 15)).
         eigensolver_verbose: Palace Verbose level for this port's mode
             solve. None uses Palace's own default.
+        eigensolver_max_its: Palace MaxIts (GMRES iteration limit of the
+            linear solve inside the eigenvalue iteration) for this port's
+            mode solve. None uses Palace's own default (45).
+        eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+            this port's mode solve: True factorizes the complex system
+            exactly, False uses a real-valued approximation. None inherits
+            the simulation's linear-solver setting. Needs Palace v0.19 or
+            later.
         modes: Palace mode numbers followed on this port's face, for a
             multimode wave port. Empty (the default) is an ordinary wave
             port that follows ``mode`` only.
@@ -382,6 +392,13 @@ class WavePortConfig(BaseModel):
         description=(
             "When True, set z_margin and lateral_margin"
             " to fill the full simulation domain"
+        ),
+    )
+    full_height: bool = Field(
+        default=False,
+        description=(
+            "When True, span the full simulation domain in z while keeping the"
+            " lateral extent set by lateral_margin"
         ),
     )
     mode: int = Field(default=1, ge=1, description="Mode number to excite")
@@ -410,6 +427,15 @@ class WavePortConfig(BaseModel):
         default=None,
         ge=0,
         description="Palace Verbose level for this port's mode solve",
+    )
+    eigensolver_max_its: int | None = Field(
+        default=None,
+        gt=0,
+        description="Palace MaxIts for this port's mode solve",
+    )
+    eigensolver_complex_coarse_solve: bool | None = Field(
+        default=None,
+        description="Palace ComplexCoarseSolve for this port's mode solve",
     )
     modes: tuple[int, ...] = Field(
         default=(),

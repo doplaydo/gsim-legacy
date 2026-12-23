@@ -87,8 +87,14 @@ jobs:
       run: |
         uv sync --no-default-groups --group docs
         case "$NOTEBOOK" in
+          nbs/thermal_*.ipynb)
+            uv sync --no-default-groups --group docs --extra femwell
+            ;;
           nbs/palace_qpdk_*.ipynb)
-            uv pip install qpdk==0.4.0
+            uv sync --no-default-groups --group docs --extra qpdk
+            ;;
+          nbs/palace_bj2012_electrode.ipynb|nbs/palace_bj2012_electrode_details.ipynb)
+            uv sync --no-default-groups --group docs --extra femwell
             ;;
           nbs/palace_inductor.ipynb)
             uv sync --no-default-groups --group docs --group palace-inductor
@@ -96,7 +102,7 @@ jobs:
           nbs/palace_*.ipynb)
             uv pip install ihp-gdsfactory==2.0.1
             ;;
-          nbs/tcad_twmzm.ipynb)
+          nbs/tcad_twmzm.ipynb|nbs/tcad_bj2012_modulator.ipynb|nbs/tcad_bj2012_modulator_details.ipynb)
             uv sync --no-default-groups --group docs --extra tcad --extra femwell
             ;;
           nbs/tcad_*.ipynb)
@@ -118,6 +124,7 @@ jobs:
       env:
         GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
         # Kernel config that exports matplotlib figures as SVG.
+
         IPYTHONDIR: ${{ github.workspace }}/scripts/ipython
         NOTEBOOK: ${{ matrix.notebook }}
         FRESH_INDUCTOR: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh_inductor }}
@@ -171,10 +178,11 @@ jobs:
         pattern: notebook-docs-*
         path: docs/nbs
         merge-multiple: true
-    # Executed notebook markdown, kept past the 1-day notebook-docs-* artifacts
     # so other documentation sites can reuse these pages without re-running
     # the simulations.
     - name: Upload executed notebook markdown
+      # Executed notebook markdown, kept past the 1-day notebook-docs-* artifacts
+
       if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
       uses: actions/upload-artifact@v4
       with:

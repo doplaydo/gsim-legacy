@@ -189,6 +189,7 @@ def _mesh_result(output_dir: Path) -> SimpleNamespace:
         fmax=50e9,
         periodic_axis=None,
         periodic_translation=None,
+        cross_section_axis=None,
         mesh_stats={},
         config_path=None,
         metadata=None,

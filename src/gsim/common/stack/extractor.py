@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from gdsfactory.technology import LayerStack as GfLayerStack
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from gsim.common.materials.registry import get_project_material_cards
-from gsim.common.stack._layer_utils import classify_layer_type, get_gds_layer_tuple
+from gsim.common.stack._layer_utils import (
+    classify_layer_type,
+    get_gds_layer_tuple,
+    has_boolean_layer,
+)
 from gsim.common.stack.materials import (
     MATERIALS_DB,
     get_material_properties,
@@ -43,6 +47,26 @@ class Layer(BaseModel):
     sidewall_angle: float = 0.0  # degrees
     mesh_resolution: str | float = "medium"
     mesh_order: int | None = None
+
+    # The PDK LayerLevel of a level whose layer is a boolean expression (e.g.
+    # ``WG - DEEP_ETCH``); ``gds_layer`` then holds only one leaf of it. Kept
+    # out of the serialized stack (YAML, ``model_dump``): a stack read back
+    # from YAML has plain layers.
+    _derived_source: Any = PrivateAttr(default=None)
+
+    @property
+    def derived_source(self) -> Any | None:
+        """The PDK ``LayerLevel`` whose boolean layer defines this level.
+
+        ``None`` for a level drawn on a single GDS layer. The Palace mesher
+        evaluates the expression on the component instead of reading the raw
+        polygons of ``gds_layer``.
+        """
+        return self._derived_source
+
+    def set_derived_source(self, level: Any | None) -> None:
+        """Remember the PDK level whose boolean layer defines this level."""
+        self._derived_source = level
 
     def get_mesh_size(self, base_size: float = 1.0) -> float:
         """Get mesh size in um for this layer.
@@ -145,6 +169,43 @@ class LayerStack(BaseModel):
     def record_omitted_substrate_layers(self, layers: list[dict]) -> None:
         """Remember substrate layers left out of the stack (informational)."""
         self._omitted_substrate_layers = list(layers)
+
+    # Material entries that a user override was written over: name ->
+    # (entry before the override, entry as written). Not serialized.
+    _material_overrides: dict[str, tuple[dict | None, dict]] = PrivateAttr(
+        default_factory=dict
+    )
+
+    def material_entry_before_override(self, name: str) -> dict | None:
+        """Return the entry of ``name`` as it was before an override was written.
+
+        A stack that is reused in place keeps the override of the last run in
+        ``materials``. This returns what the entry held before that override,
+        so that a new override does not build on the old one. An entry that
+        was edited after the override was written counts as it is.
+
+        Args:
+            name: Material name, as spelled in ``materials``.
+
+        Returns:
+            A copy of the entry, or None if the stack has none.
+        """
+        current = self.materials.get(name)
+        record = self._material_overrides.get(name)
+        entry = record[0] if record is not None and current == record[1] else current
+        return None if entry is None else dict(entry)
+
+    def record_material_override(
+        self, name: str, before: dict | None, written: dict
+    ) -> None:
+        """Remember what an override replaced in the entry of ``name``.
+
+        Args:
+            name: Material name, as spelled in ``materials``.
+            before: The entry before the override, or None if there was none.
+            written: The entry that was written into ``materials``.
+        """
+        self._material_overrides[name] = (before, dict(written))
 
     @classmethod
     def from_layer_list(cls, layerList: list[Layer]) -> LayerStack:
@@ -473,6 +534,9 @@ def extract_layer_stack(
             layer_type=layer_type,
             sidewall_angle=float(sidewall_angle),
         )
+
+        if has_boolean_layer(layer_level):
+            layer.set_derived_source(layer_level)
 
         stack.layers[layer_name] = layer
         materials_used.add(material)

@@ -123,3 +123,20 @@ lossless snapshot with zero extinction coefficient.
 
 Analytic inputs other than wavelength and `eps_real` output are not supported by the scalar index resolver. Invalid or
 non-real equation results raise `MaterialModelError`; out-of-range wavelengths raise `WavelengthOutOfRangeError`.
+
+## Palace material overrides
+
+A constant RF card of the PDK sets the permittivity, loss and conductivity that the Palace config
+uses for the materials of the stack. Stack extraction reads a scalar permittivity, the loss tangent
+`eps_imag / eps_real` and a scalar conductivity. It raises an error that names the material for a
+dispersive or magnetic RF model, a wrong unit, or a diagonal (three-value) conductivity.
+
+`sim.set_material(name, ...)` is laid over the stack entry of that material, and the properties it
+sets win. The others stay as the stack has them. For example, `set_material("sio2",
+loss_tangent=0.01)` keeps the permittivity of the stack, and `set_material("silicon",
+permittivity=12.5)` keeps its conductivity. A constant permittivity in the override replaces the
+dispersion models of the entry. A conductivity or a loss tangent replaces the other one, because Palace takes only one of
+them per material.
+
+At optical wavelengths the dispersion model of the material sets the permittivity and the loss, and the conductivity is
+not used, with or without an override.

@@ -142,7 +142,9 @@ def test_viewer_grid_estimate_matches_metadata(
     options_match = re.search(r"const options = (.*);", viewer.html)
     assert options_match is not None
     options = json.loads(options_match.group(1))
-    template = files("gsim.fdtd").joinpath("assets/mesh-viewer.html").read_text("utf8")
+    template = (
+        files("gsim.common.viz").joinpath("assets/mesh-viewer.html").read_text("utf8")
+    )
     stats_code = template[
         template.index("function formatNumber(") : template.index(
             "function buildModel("

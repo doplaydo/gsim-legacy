@@ -20,7 +20,9 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from gsim.common import Geometry, LayerStack
 from gsim.common.cloud import CloudJobMixin
+from gsim.palace._margins import normalize_margin
 from gsim.palace._mesh_reuse import PORT_LISTS
+from gsim.palace._superconductor import SuperconductorConfig
 from gsim.palace.models import (
     CPWPortConfig,
     ImpedanceBoundaryConfig,
@@ -52,7 +54,9 @@ if TYPE_CHECKING:
     import plotly.graph_objects as go
     from gdsfactory.component import Component
 
+    from gsim.common.viz.gmsh import MeshViewer
     from gsim.palace._mesh_fingerprint import PortDeclaration
+    from gsim.palace.estimate import ResourceEstimate
     from gsim.palace.mesh.geometry import GeometryData
     from gsim.palace.mesh.nets import Nets
     from gsim.palace.ports.config import PalacePort
@@ -93,6 +97,34 @@ _MIN_DOFS_PER_RANK = 50_000
 _MAX_DIRECT_SOLVE_RANKS = 4
 
 
+def _cell_count(mesh_stats: dict) -> int:
+    """Count the cells that carry the unknowns of a mesh.
+
+    A 3D mesh has tetrahedra in ``elements`` next to its surface, line and
+    point elements, and the heuristics below take ``elements`` as it is. A 2D
+    mesh has none: its unknowns live on the triangles, so the line elements of
+    the conductors and of the boundary and its points must not be counted.
+
+    Args:
+        mesh_stats: Mesh statistics. ``elements_by_type`` names the Gmsh
+            element types; without it every element is counted.
+
+    Returns:
+        The number of triangles and quadrangles of a 2D mesh, otherwise the
+        number of elements.
+    """
+    elements = int(mesh_stats.get("elements") or 0)
+    by_type = mesh_stats.get("elements_by_type")
+    if mesh_stats.get("tetrahedra") or not by_type:
+        return elements
+    cells = sum(
+        int(count)
+        for name, count in by_type.items()
+        if str(name).startswith(("Triangle", "Quadrangle"))
+    )
+    return cells or elements
+
+
 def _estimate_dofs(mesh_stats: dict) -> int | None:
     """Estimate total unknowns from mesh statistics.
 
@@ -101,7 +133,7 @@ def _estimate_dofs(mesh_stats: dict) -> int | None:
     """
     if not mesh_stats:
         return None
-    elements = mesh_stats.get("elements") or 0
+    elements = _cell_count(mesh_stats)
     if not elements:
         return None
     is_3d = bool(mesh_stats.get("tetrahedra"))
@@ -228,12 +260,20 @@ def _resolve_pdk_authoritative_stack(
 
     # Apply material overrides to both canonical names and PDK tokens
     # that resolve to them. Layers retain their original material token.
+    # Each override is laid over the entry of its token, so a property it
+    # does not set stays as the PDK has it.
+    before = dict(canonical.materials)
     for name, props in materials.items():
         target = MATERIAL_ALIASES.get(name.lower(), name.lower())
-        for token in canonical.materials:
-            if MATERIAL_ALIASES.get(token.lower(), token.lower()) == target:
-                canonical.materials[token] = props.to_dict()
-        canonical.materials[name] = props.to_dict()
+        matching = [
+            token
+            for token in before
+            if MATERIAL_ALIASES.get(token.lower(), token.lower()) == target
+        ]
+        for token in matching:
+            canonical.materials[token] = _merge_override(before[token], props)
+        own = before.get(name) or next((before[t] for t in matching), None)
+        canonical.materials[name] = _merge_override(own, props)
 
     # Keep stack free of synthetic air regions; Palace airboxes are
     # generated explicitly from set_airbox().
@@ -270,6 +310,66 @@ def _flat_copy(component: Component) -> Component:
     return copied
 
 
+def _merge_override(
+    base: Mapping[str, Any] | None, props: MaterialConfig
+) -> dict[str, Any]:
+    """Lay a material override over the entry it applies to.
+
+    The properties the override sets win. The others stay as the entry has
+    them, so ``set_material("sio2", loss_tangent=0.01)`` keeps the permittivity.
+    A constant permittivity in the override replaces the dispersion models of
+    the entry, because a model would win over it. A conductivity or a loss
+    tangent above zero replaces the other one of the entry, because Palace
+    takes only one of them per material.
+
+    Args:
+        base: The stack entry before the override, or None if there is none.
+        props: The override recorded by ``set_material``.
+
+    Returns:
+        The properties to write into ``stack.materials``.
+    """
+    override: dict[str, Any] = dict(props.to_dict())
+    if not base:
+        return override
+    merged = {**base, **override}
+    if "permittivity" in override:
+        merged.pop("dispersion_models", None)
+    for given, other in (
+        ("conductivity", "loss_tangent"),
+        ("loss_tangent", "conductivity"),
+    ):
+        if override.get(given) and other not in override:
+            merged.pop(other, None)
+    return merged
+
+
+def _apply_material_overrides(
+    stack: LayerStack, materials: Mapping[str, MaterialConfig]
+) -> None:
+    """Write the overrides into ``stack.materials``.
+
+    An override is laid over the entry with its exact name and written under
+    that name. If the stack has none, it is laid over the only entry that
+    differs from it in case, and written under both names, because layers
+    look their material up by the spelling of the stack. A property that the
+    override does not set stays as the entry has it.
+    """
+    stack_names = set(stack.materials)
+    for name, props in materials.items():
+        same = [key for key in stack_names if key.lower() == name.lower()]
+        sibling = same[0] if name not in stack_names and len(same) == 1 else None
+        source = name if sibling is None else sibling
+        before = stack.material_entry_before_override(source)
+        merged = _merge_override(before, props)
+        keys = [name]
+        if sibling is not None and sibling not in materials:
+            keys.append(sibling)
+        for key in keys:
+            stack.materials[key] = dict(merged)
+            stack.record_material_override(key, before, merged)
+
+
 def _resolve_layer_stack(
     stack: LayerStack | None,
     stack_kwargs: Mapping[str, Any],
@@ -298,9 +398,7 @@ def _resolve_layer_stack(
     """
     # If a custom stack was given via set_stack(layer_stack), use it
     if stack is not None and stack_kwargs.get("_prebuilt"):
-        # Apply material overrides
-        for name, props in materials.items():
-            stack.materials[name] = props.to_dict()
+        _apply_material_overrides(stack, materials)
         return stack
 
     if stack_kwargs.get("pdk_authoritative"):
@@ -318,9 +416,7 @@ def _resolve_layer_stack(
     }
     built = get_stack(yaml_path=stack_kwargs.get("yaml_path"), **kwargs)
 
-    # Apply material overrides
-    for name, props in materials.items():
-        built.materials[name] = props.to_dict()
+    _apply_material_overrides(built, materials)
 
     # Keep stack free of synthetic air regions; Palace airboxes are
     # generated explicitly from set_airbox().
@@ -380,6 +476,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         geometry: Geometry | None
         stack: LayerStack | None
         materials: dict[str, MaterialConfig]
+        superconductors: dict[str, SuperconductorConfig]
         refinement: RefinementConfig
         mesh_config: MeshConfig
         simulation_type: Literal[
@@ -388,6 +485,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         absorbing_boundary: bool | None
         absorbing_order: Literal[1, 2]
         _pec_default_noted: bool
+        _superconductor_warned: set[str]
         _output_dir: Path | None
         _stack_kwargs: dict[str, Any]
         _airbox_config: dict[str, Any]
@@ -729,8 +827,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     def set_airbox(
         self,
         *,
-        margin_x: float | None = None,
-        margin_y: float | None = None,
+        margin_x: float | tuple[float, float] | None = None,
+        margin_y: float | tuple[float, float] | None = None,
         z_above: float | None = None,
         z_below: float | None = None,
         material: str = "air",
@@ -754,10 +852,13 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         airbox region remains air.
 
         Args:
-            margin_x: Airbox x-margin around the design (um).
-                Defaults to ``0.0`` when omitted.
-            margin_y: Airbox y-margin around the design (um).
-                Defaults to ``0.0`` when omitted.
+            margin_x: Airbox x-margin around the design (um). A float pads
+                both sides equally; a ``(low, high)`` tuple pads the -x side
+                by ``low`` and the +x side by ``high``. Defaults to ``0.0``
+                when omitted.
+            margin_y: Airbox y-margin around the design (um), a float or a
+                ``(low, high)`` tuple for the -y and +y sides. Defaults to
+                ``0.0`` when omitted.
             z_above: Airbox extension above the stack top (um).
                 Defaults to ``0.0`` when omitted.
             z_below: Airbox extension below the stack bottom (um).
@@ -771,16 +872,21 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 substrate layer left out of the stack does not move it.
             material: Background material name for the padded region
                 (default ``"air"``).
+
+        Note:
+            With wave ports and the default PEC outer wall, a conductor that
+            touches a side wall without a port on it is shorted to the box.
+            The 2-D port eigenproblem then finds only an evanescent mode. Give
+            such a side a margin, and use ``0`` only on the sides the ports
+            face. A corner whose ports face -y and +x needs
+            ``margin_x=(50, 0), margin_y=(0, 50)``, which one margin per axis
+            cannot express.
         """
-        mx = 0.0 if margin_x is None else margin_x
-        my = 0.0 if margin_y is None else margin_y
+        mx = normalize_margin(0.0 if margin_x is None else margin_x, "margin_x")
+        my = normalize_margin(0.0 if margin_y is None else margin_y, "margin_y")
         za = 0.0 if z_above is None else z_above
         zb = 0.0 if z_below is None else z_below
 
-        if mx < 0:
-            raise ValueError("margin_x must be >= 0")
-        if my < 0:
-            raise ValueError("margin_y must be >= 0")
         if za < 0 or zb < 0:
             raise ValueError("z_above and z_below must be >= 0")
         if not material or not isinstance(material, str):
@@ -922,6 +1028,75 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 inductance=inductance,
                 name=name,
             )
+        )
+
+    def set_superconductor(
+        self,
+        layer: str,
+        *,
+        london_depth: float,
+        thickness: float | None = None,
+    ) -> None:
+        """Make a conductor layer superconducting, by its London penetration depth.
+
+        ``write_config()`` then writes a lossless ``Boundaries.Impedance``
+        entry with the surface inductance ``Ls`` [H per square] on the layer's
+        surfaces, in place of the layer's ``Conductivity`` or ``PEC`` entry.
+        Nothing about Palace's reading of these entries was verified; the
+        model and its limits are in ``docs/palace_conductors.md``.
+
+        The value depends on how the layer is meshed, with the film thickness
+        ``t`` and the London depth ``lambda`` (``coth`` is the hyperbolic
+        cotangent, ``mu0`` the vacuum permeability):
+
+        - planar conductor (``planar_conductors=True``, or a layer thinner than
+          0.02 um): one sheet carrying the whole current,
+          ``Ls = mu0 (lambda / 2) coth(t / 2 lambda)``. Use it for
+          ``t <= lambda``.
+        - 3D conductor shell (the default): each face gets
+          ``Ls = mu0 lambda coth(t / 2 lambda)``. Use it for ``t >= 4 lambda``.
+        - boundary-mode (2D) conductor: each face as for the shell.
+
+        For a thin film the sheet tends to ``mu0 lambda^2 / t`` and each face to
+        twice that, so the two faces in parallel give the same film. Between
+        ``t = lambda``
+        and ``t = 4 lambda`` neither model is validated and errors may reach
+        about 20 %.
+
+        The conductors are the ones the stack names: a layer that is not a
+        conductor, or a zero-thickness layer with no ``thickness`` here, is
+        refused when the configuration is written. To make a layer normal
+        metal again, remove it with ``sim.superconductors.pop(layer)``.
+
+        Args:
+            layer: Name of a conductor layer of the stack.
+            london_depth: London penetration depth lambda [um], from a cited
+                source for the material, film and temperature. gsim has no
+                table of values. Values below 1e-4 um are refused: they are
+                meters.
+            thickness: Film thickness [um]. ``None`` (the default) takes the
+                layer's thickness in the stack.
+
+        Raises:
+            ValueError: For an electrostatic or magnetostatic simulation,
+                where Palace has no surface impedance, or for a London depth
+                or thickness that is not positive or is given in meters.
+
+        Example:
+            >>> sim.set_superconductor("metal1", london_depth=0.1)
+            >>> sim.set_superconductor("metal1", london_depth=0.2, thickness=0.1)
+        """
+        if self.simulation_type in ("electrostatic", "magnetostatic"):
+            raise ValueError(
+                "Superconducting layers do not apply to "
+                f"{self.simulation_type} simulations: Palace has no surface "
+                "impedance there. Use a driven, eigenmode or boundary-mode "
+                "simulation."
+            )
+        if not isinstance(layer, str) or not layer:
+            raise ValueError("layer must be the name of a stack layer")
+        self.superconductors[layer] = SuperconductorConfig(
+            london_depth=london_depth, thickness=thickness
         )
 
     def set_pn_junction(
@@ -1710,6 +1885,16 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     # Visualization
     # -------------------------------------------------------------------------
 
+    def _require_mesh_path(self) -> Path:
+        """Return the generated Palace mesh path or raise a setup error."""
+        if self._output_dir is None:
+            raise ValueError("Output directory not set. Call set_output_dir() first.")
+
+        mesh_path = self._output_dir / f"{self._model_name()}.msh"
+        if not mesh_path.exists():
+            raise ValueError(f"Mesh file not found: {mesh_path}. Call mesh() first.")
+        return mesh_path
+
     def plot_mesh(
         self,
         output: str | Path | None = None,
@@ -1746,16 +1931,11 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         """
         from gsim.viz import plot_mesh as _plot_mesh
 
-        if self._output_dir is None:
-            raise ValueError("Output directory not set. Call set_output_dir() first.")
-
-        mesh_path = self._output_dir / f"{self._model_name()}.msh"
-        if not mesh_path.exists():
-            raise ValueError(f"Mesh file not found: {mesh_path}. Call mesh() first.")
+        mesh_path = self._require_mesh_path()
 
         # Default output path for the static rendering path.
         if output is None and interactive is not True:
-            output = self._output_dir / "mesh.png"
+            output = mesh_path.parent / "mesh.png"
 
         _plot_mesh(
             msh_path=mesh_path,
@@ -1857,6 +2037,77 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             filename,
             include_layout=include_layout,
             include_substrate=include_substrate,
+        )
+
+    def plot_3d(
+        self,
+        *,
+        show_mesh: bool = False,
+        show_groups: Sequence[str] | None = None,
+        hide_groups: Sequence[str] = (),
+        include_internal_groups: bool = False,
+        color_palette: Sequence[str] | None = None,
+        group_opacity: float | None = 0.65,
+        zoom_to_cursor: bool = True,
+        footer_title: str = "Mesh statistics",
+        cell_count_label: str = "Finite elements",
+        height: int = 600,
+    ) -> MeshViewer:
+        """Show the Palace mesh in the shared interactive Three.js viewer.
+
+        Requires :meth:`mesh` to be called first. The existing
+        :meth:`plot_mesh` method remains available for PyVista rendering.
+
+        Args:
+            show_mesh: Draw mesh edges over the physical-group surfaces.
+            show_groups: Group-name patterns to show initially, or all when
+                omitted or empty. A group matches when its name contains the
+                pattern, as in :meth:`plot_mesh`. Example: ``["metal", "P"]``.
+            hide_groups: Group-name patterns to hide initially, matched like
+                ``show_groups``. Hiding wins over showing.
+            include_internal_groups: Include autogenerated interfaces and mesh
+                helpers in the controls. They remain hidden initially.
+            color_palette: Ordered physical-group colors. Defaults to the
+                unique generic-PDK layer colors in layer-view order.
+            group_opacity: Uniform physical-group opacity from 0 to 1. Set to
+                ``None`` to restore the shared viewer's legacy opacity rules.
+            zoom_to_cursor: Zoom toward the pointer instead of the view center.
+            footer_title: Heading shown above the mesh statistics.
+            cell_count_label: Solver-specific label for the finite-element count.
+            height: Notebook iframe height in pixels.
+        """
+        from gsim.common.viz.gmsh import (
+            generic_pdk_color_palette,
+            plot_mesh_interactive,
+        )
+
+        resolved_color_palette = (
+            generic_pdk_color_palette() if color_palette is None else color_palette
+        )
+
+        return plot_mesh_interactive(
+            self._require_mesh_path(),
+            mode="mesh" if show_mesh else "surface",
+            # An empty list shows every group, as in plot_mesh.
+            show_groups=list(show_groups) if show_groups else None,
+            hide_groups=hide_groups,
+            group_match="substring",
+            include_internal_groups=include_internal_groups,
+            color_palette=resolved_color_palette,
+            group_opacity=group_opacity,
+            port_color="#f4f7fb",
+            largest_group_color=None,
+            zoom_to_cursor=zoom_to_cursor,
+            mesh_unit_um=1.0,
+            title="GDSFactory Palace",
+            footer_title=footer_title,
+            cell_count_label=cell_count_label,
+            footer_tooltip=(
+                "Number of highest-dimensional finite elements written to the "
+                "Palace mesh."
+            ),
+            port_group_prefixes=("P",),
+            height=height,
         )
 
     # -------------------------------------------------------------------------
@@ -2390,6 +2641,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                     z_margin=port_config.z_margin,
                     lateral_margin=port_config.lateral_margin,
                     max_size=port_config.max_size,
+                    full_height=port_config.full_height,
                     excited=port_config.excited,
                     mode=port_config.mode,
                     offset=port_config.offset,
@@ -2398,6 +2650,10 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                     eigensolver_ksp_tol=port_config.eigensolver_ksp_tol,
                     eigensolver_max_size=port_config.eigensolver_max_size,
                     eigensolver_verbose=port_config.eigensolver_verbose,
+                    eigensolver_max_its=port_config.eigensolver_max_its,
+                    eigensolver_complex_coarse_solve=(
+                        port_config.eigensolver_complex_coarse_solve
+                    ),
                     modes=port_config.modes,
                     excite_modes=port_config.excite_modes,
                     pilot_paths=port_config.pilot_paths,
@@ -2576,9 +2832,12 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 print(line)  # noqa: T201
 
         if elements and not tets:
+            # A 2D mesh holds its unknowns on the triangles, not on the line
+            # and point elements of its boundaries.
+            cells = _cell_count(stats)
             p = 2
-            nd_dofs_est = elements * p * (p + 1)
-            h1_dofs_est = elements * (p + 1) * (p + 2) // 2
+            nd_dofs_est = cells * p * (p + 1)
+            h1_dofs_est = cells * (p + 1) * (p + 2) // 2
             print(f"  Est. ND-space DOFs (order {p}):  ~{nd_dofs_est:,}")  # noqa: T201
             print(f"  Est. H1-space DOFs (order {p}):  ~{h1_dofs_est:,}")  # noqa: T201
             print(f"  Est. total DOFs:                  ~{nd_dofs_est + h1_dofs_est:,}")  # noqa: T201
@@ -3053,7 +3312,11 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         Copied from the source, as independent copies that replace what this
         simulation had: the geometry, the stack and its settings, the
-        material overrides, the airbox, the PEC blocks, the symmetry plane,
+        material overrides, the superconducting layers (``set_superconductor``;
+        they are a property of the layers, like the material overrides, and
+        not an input of the mesh, so changing one never invalidates the mesh;
+        a warning is logged when this replaces a different setting of this
+        simulation), the airbox, the PEC blocks, the symmetry plane,
         the wirebonds, the mesh settings the source's mesh was made with (as
         ``mesh_config``, after presets and auto-sizing) and the port
         declarations. The geometry copy is flat:
@@ -3228,6 +3491,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         stack = None if source.stack is None else source.stack.model_copy(deep=True)
         stack_kwargs = copy.deepcopy(source._stack_kwargs)
         materials = {k: v.model_copy(deep=True) for k, v in source.materials.items()}
+        superconductors = {
+            k: v.model_copy(deep=True) for k, v in source.superconductors.items()
+        }
         airbox_config = copy.deepcopy(source._airbox_config)
         # The settings the source's mesh was made with, so ``mesh_config``
         # shows the receiver the sizes of the mesh it holds
@@ -3326,9 +3592,19 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         )
 
         # 5. One assignment block; every value is a validated model already
+        if self.superconductors and self.superconductors != superconductors:
+            logger.warning(
+                "reuse_mesh: the superconducting layers %s of this %s are "
+                "replaced by those of the source %s (%s).",
+                sorted(self.superconductors),
+                name,
+                source_name,
+                sorted(superconductors) or "none",
+            )
         self.geometry = geometry
         self.stack = stack
         self.materials = materials
+        self.superconductors = superconductors
         self.mesh_config = mesh_config
         self._last_mesh_config = mesh_config.model_copy(deep=True)
         for kind, cfgs in ports.items():
@@ -3483,6 +3759,44 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         """Keyword arguments only this problem type gives the config generator."""
         return {}
 
+    def _warn_superconductors(self, stack: LayerStack) -> None:
+        """Log what a superconducting layer's model does not cover, once each.
+
+        ``write_config()`` runs more than once per simulation (validation
+        writes it again), so each message is remembered by a key that holds the
+        layer and its settings: a changed setting is logged again.
+
+        Args:
+            stack: The resolved layer stack.
+        """
+        if not self.superconductors or self._last_mesh_result is None:
+            return
+        from gsim.palace._superconductor import (
+            resolve_superconductors,
+            superconductor_messages,
+        )
+
+        uses = resolve_superconductors(
+            self.superconductors,
+            self._last_mesh_result.groups or {},
+            stack,
+            self.simulation_type,
+        )
+        driven = self._get_problem_settings("driven")
+        wave_ports = bool(getattr(self, "wave_ports", None)) or any(
+            p.port_type == PortType.WAVEPORT for p in self._last_ports
+        )
+        messages = superconductor_messages(
+            uses,
+            simulation_type=self.simulation_type,
+            wave_ports=wave_ports,
+            waveport_boundary=driven.waveport_boundary if driven is not None else "pec",
+        )
+        for key, message in messages.items():
+            if key not in self._superconductor_warned:
+                self._superconductor_warned.add(key)
+                logger.warning("%s", message)
+
     def write_config(
         self,
         *,
@@ -3584,7 +3898,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             metallic_boundaries=metallic,
             **self._config_options(),
             magnetostatic_config=self._get_problem_settings("magnetostatic"),
+            superconductors=self.superconductors,
         )
+        self._warn_superconductors(stack)
 
         # Validate mesh and config unless this is a photonic workflow.
         if not photonic and validate_mesh:
@@ -3597,6 +3913,73 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     # -------------------------------------------------------------------------
     # Cloud: fine-grained control
     # -------------------------------------------------------------------------
+
+    def estimate_resources(
+        self, *, machine_memory_gib: float | None = None
+    ) -> ResourceEstimate:
+        """Estimate the peak memory and the solve time of this simulation.
+
+        Call it after :meth:`mesh` and :meth:`write_config`: it reads the mesh
+        statistics and the written ``config.json`` and changes nothing. The
+        number of unknowns is counted in the generated mesh. Memory is the
+        figure to rely on (typical error 4 to 16 % for driven and eigenmode
+        runs); time is given as a range only. Solvers and linear solvers
+        without a fit get no estimate (``available`` is ``False``).
+
+        Args:
+            machine_memory_gib: Memory per node (GiB) to compare the estimate
+                with. ``None`` takes the largest successful run in the fitted
+                data, 194.55 GiB on 95 MPI processes, which is not a limit of
+                the cloud service.
+
+        Returns:
+            The :class:`~gsim.palace.estimate.ResourceEstimate`.
+
+        Example:
+            >>> sim.mesh()
+            >>> sim.write_config()
+            >>> estimate = sim.estimate_resources()
+            >>> print(estimate)
+        """
+        import json
+
+        from gsim.palace.estimate import (
+            estimate_from_inputs,
+            unavailable_estimate,
+        )
+
+        result = self._last_mesh_result
+        if result is None:
+            return unavailable_estimate(
+                "no mesh: call mesh() first", machine_memory_gib=machine_memory_gib
+            )
+        config_path = getattr(result, "config_path", None)
+        if config_path is None and self._output_dir is not None:
+            config_path = self._output_dir / "config.json"
+        if config_path is None or not Path(config_path).is_file():
+            return unavailable_estimate(
+                "no config.json: call write_config() first",
+                machine_memory_gib=machine_memory_gib,
+            )
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        return estimate_from_inputs(
+            config,
+            getattr(result, "mesh_stats", None),
+            machine_memory_gib=machine_memory_gib,
+        )
+
+    def _log_resource_estimate(self) -> None:
+        """Log the resource estimate before a job is prepared for upload.
+
+        The estimate is advice: whatever goes wrong while making it is logged
+        at debug level and never stops the upload.
+        """
+        from gsim.palace.estimate import log_estimate
+
+        try:
+            log_estimate(self.estimate_resources())
+        except Exception:
+            logger.debug("Palace resource estimate failed", exc_info=True)
 
     def _prepare_upload_dir(self) -> Path:
         """Prepare a temp directory with all config/mesh files for upload.
@@ -3615,6 +3998,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
 
         # Always (re)generate config.json to reflect current driven settings
         self.write_config()
+        self._log_resource_estimate()
 
         # Copy input files to a temp dir so we don't destroy the user's directory
         tmp = Path(tempfile.mkdtemp(prefix="palace_"))
@@ -3811,11 +4195,21 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         run_config = config_path
         local_config = None
         config_text = config_path.read_text()
-        if '"Crack"' in config_text:
+        has_crack = '"Crack"' in config_text
+        # The version is asked for only when something depends on it.
+        version = launch_version(launch) if has_crack or self.superconductors else None
+        if has_crack:
             config = json.loads(config_text)
-            stripped = strip_crack(config, launch_version(launch))
+            stripped = strip_crack(config, version)
             if stripped is not config:
                 local_config = stripped
+        if self.superconductors and json.loads(config_text).get("Boundaries", {}).get(
+            "Impedance"
+        ):
+            from gsim.palace._superconductor import version_warning
+
+            if message := version_warning(version):
+                logger.warning("%s", message)
 
         try:
             if local_config is not None:
@@ -4047,6 +4441,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         z_margin: float = 0.0,
         lateral_margin: float = 0.0,
         max_size: bool = False,
+        full_height: bool = False,
         mode: int = 1,
         excited: bool = True,
         offset: float = 0.0,
@@ -4055,6 +4450,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         eigensolver_ksp_tol: float | None = None,
         eigensolver_max_size: int | None = None,
         eigensolver_verbose: int | None = None,
+        eigensolver_max_its: int | None = None,
+        eigensolver_complex_coarse_solve: bool | None = None,
     ) -> None:
         """Add a single element wave port.
 
@@ -4067,6 +4464,12 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             max_size: When True, automatically set z_margin and lateral_margin
                 to fill the full simulation domain boundary on that side.
                 Overrides z_margin and lateral_margin values.
+            full_height: When True, span the full simulation domain in z while
+                the lateral extent stays governed by lateral_margin. Use this
+                for partial-width ports (e.g. one port per signal line on a
+                shared boundary face), where max_size would make the ports
+                overlap but the stack-clamped default z extent would place a
+                PEC lid just above the top metal. Ignored when max_size=True.
             mode: Mode number to excite.
             excited: Whether this port is excited
             offset: Offset distance used for scattering parameter de-embedding.
@@ -4083,6 +4486,17 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 pick its own default.
             eigensolver_verbose: Palace Verbose level for this port's
                 mode solve. None uses Palace's own default.
+            eigensolver_max_its: Palace MaxIts (GMRES iteration limit of
+                the linear solve inside the eigenvalue iteration) for this
+                port's mode solve. None uses Palace's own default (45).
+                Raise it when the two ends of a uniform line report
+                different propagation constants in ``palace.log``.
+            eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+                this port's mode solve: True factorizes the complex system
+                exactly, False uses a real-valued approximation. None
+                inherits the simulation's linear-solver setting
+                (``complex_coarse_solve``, True by default). Needs Palace
+                v0.19 or later.
 
         Example:
             >>> sim.add_wave_port(
@@ -4103,6 +4517,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 z_margin=z_margin,
                 lateral_margin=lateral_margin,
                 max_size=max_size,
+                full_height=full_height,
                 mode=mode,
                 excited=excited,
                 offset=offset,
@@ -4111,6 +4526,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 eigensolver_ksp_tol=eigensolver_ksp_tol,
                 eigensolver_max_size=eigensolver_max_size,
                 eigensolver_verbose=eigensolver_verbose,
+                eigensolver_max_its=eigensolver_max_its,
+                eigensolver_complex_coarse_solve=eigensolver_complex_coarse_solve,
             )
         )
 
@@ -4133,6 +4550,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         eigensolver_ksp_tol: float | None = None,
         eigensolver_max_size: int | None = None,
         eigensolver_verbose: int | None = None,
+        eigensolver_max_its: int | None = None,
+        eigensolver_complex_coarse_solve: bool | None = None,
     ) -> None:
         """Add a wave port that follows several modes on one port face.
 
@@ -4179,6 +4598,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             eigensolver_ksp_tol: Palace KSPTol of the mode solve.
             eigensolver_max_size: Palace MaxSize of the mode solve.
             eigensolver_verbose: Palace Verbose level of the mode solve.
+            eigensolver_max_its: Palace MaxIts of the mode solve.
+            eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve of
+                the mode solve (Palace v0.19 or later).
 
         Raises:
             ValueError: If this is not a driven simulation, or the modes,
@@ -4224,6 +4646,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             eigensolver_ksp_tol=eigensolver_ksp_tol,
             eigensolver_max_size=eigensolver_max_size,
             eigensolver_verbose=eigensolver_verbose,
+            eigensolver_max_its=eigensolver_max_its,
+            eigensolver_complex_coarse_solve=eigensolver_complex_coarse_solve,
         )
         self.wave_ports = [p for p in self.wave_ports if p.name != name]
         self.wave_ports.append(config)
@@ -4246,6 +4670,14 @@ class _PalaceSimBase(PalaceSimMixin, BaseModel):
     geometry: Geometry | None = None
     stack: LayerStack | None = None
     materials: dict[str, MaterialConfig] = Field(default_factory=dict)
+    superconductors: dict[str, SuperconductorConfig] = Field(
+        default_factory=dict,
+        description=(
+            "Superconducting conductor layers by stack layer name, set with "
+            "``set_superconductor``. A public field, so it survives saved "
+            "settings (``model_dump_json`` / ``model_validate``)."
+        ),
+    )
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     # Defaults set by each problem class
     simulation_type: Literal[
@@ -4279,6 +4711,8 @@ class _PalaceSimBase(PalaceSimMixin, BaseModel):
     _output_dir: Path | None = PrivateAttr(default=None)
     _configured_ports: bool = PrivateAttr(default=False)
     _pec_default_noted: bool = PrivateAttr(default=False)
+    # Keys of the superconducting-layer warnings already logged
+    _superconductor_warned: set[str] = PrivateAttr(default_factory=set)
     _last_mesh_result: Any = PrivateAttr(default=None)
     # The mesh settings the last mesh was made with, after presets and
     # auto-sizing; ``mesh_config`` holds only what the user set

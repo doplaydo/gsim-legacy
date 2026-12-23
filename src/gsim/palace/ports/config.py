@@ -80,11 +80,14 @@ class PalacePort:
     z_margin: float = 0.0  # For waveports: height margin in um
     lateral_margin: float = 0.0
     max_size: bool = False  # When True, fill the full simulation domain
+    # When True, span the domain in z only; lateral extent stays lateral_margin
+    full_height: bool = False
     mode: int = 1  # Mode number to excite.
     offset: float = 0.0  # Offset distance used for scattering parameter de-embedding.
 
     # Waveport 2D eigensolver controls (Palace SolverType/EigenTol/KSPTol/
-    # MaxSize/Verbose) - unrelated to max_size above, which sizes geometry.
+    # MaxSize/Verbose) - unrelated to max_size
+    # above, which sizes geometry.
     # None for any of these lets Palace use its own default.
     eigensolver_type: Literal["Default", "SLEPc", "ARPACK"] | None = None
     eigensolver_tol: float | None = None
@@ -98,6 +101,11 @@ class PalacePort:
     modes: tuple[int, ...] = ()
     excite_modes: Literal["active", "all"] = "active"
     pilot_paths: dict[int, list[list[float]]] = field(default_factory=dict)
+
+    # Further port eigensolver controls (Palace MaxIts/ComplexCoarseSolve),
+    # declared last so positional construction of earlier fields is unchanged.
+    eigensolver_max_its: int | None = None
+    eigensolver_complex_coarse_solve: bool | None = None
 
     @property
     def direction(self) -> str:
@@ -395,6 +403,7 @@ def configure_wave_port(
     z_margin: float = 0.0,
     lateral_margin: float = 0.0,
     max_size: bool = False,
+    full_height: bool = False,
     mode: int = 1,
     excited: bool = True,
     offset: float = 0.0,
@@ -406,6 +415,8 @@ def configure_wave_port(
     modes: Sequence[int] = (),
     excite_modes: Literal["active", "all"] = "active",
     pilot_paths: Mapping[int, Sequence[Sequence[float]]] | None = None,
+    eigensolver_max_its: int | None = None,
+    eigensolver_complex_coarse_solve: bool | None = None,
 ):
     """Configure gdsfactory port(s) as wave ports for Palace simulation.
 
@@ -418,6 +429,9 @@ def configure_wave_port(
         lateral_margin: Margin in the x/y direction
         max_size: When True, automatically set z_margin and lateral_margin
             to fill the full simulation domain boundary on that side.
+        full_height: When True, span the full simulation domain in z while
+            keeping the lateral extent set by lateral_margin. Use for
+            partial-width ports whose mode extends into the air box.
         mode: Mode number to excite.
         offset: Offset distance used for scattering parameter de-embedding.
         excited: Whether port is excited vs just measured (default: True)
@@ -434,6 +448,12 @@ def configure_wave_port(
             its own default.
         eigensolver_verbose: Palace Verbose level for this port's mode
             solve. None uses Palace's own default.
+        eigensolver_max_its: Palace MaxIts (GMRES iteration limit of the
+            linear solve inside the eigenvalue iteration) for this port's
+            mode solve. None uses Palace's own default (45).
+        eigensolver_complex_coarse_solve: Palace ComplexCoarseSolve for
+            this port's mode solve. None inherits the simulation's
+            linear-solver setting. Needs Palace v0.19 or later.
         modes: Palace modes followed on the port's face (multimode wave
             port); empty for an ordinary wave port. ``mode`` is the active
             one and must be in the list.
@@ -481,6 +501,7 @@ def configure_wave_port(
         port.info["z_margin"] = z_margin
         port.info["lateral_margin"] = lateral_margin
         port.info["max_size"] = max_size
+        port.info["full_height"] = full_height
         port.info["mode"] = mode
         port.info["offset"] = offset
         port.info["excited"] = excited
@@ -489,6 +510,8 @@ def configure_wave_port(
         port.info["eigensolver_ksp_tol"] = eigensolver_ksp_tol
         port.info["eigensolver_max_size"] = eigensolver_max_size
         port.info["eigensolver_verbose"] = eigensolver_verbose
+        port.info["eigensolver_max_its"] = eigensolver_max_its
+        port.info["eigensolver_complex_coarse_solve"] = eigensolver_complex_coarse_solve
         port.info["modes"] = list(mode_list)
         port.info["excite_modes"] = excite_modes
         port.info["pilot_paths"] = [
@@ -717,6 +740,7 @@ def extract_ports(component, stack: LayerStack) -> list[PalacePort]:
             z_margin=info.get("z_margin", 0.0),
             lateral_margin=info.get("lateral_margin", 0.0),
             max_size=info.get("max_size", False),
+            full_height=info.get("full_height", False),
             excited=info.get("excited", True),
             mode=info.get("mode", 1),
             offset=info.get("offset", 0.0),
@@ -725,6 +749,10 @@ def extract_ports(component, stack: LayerStack) -> list[PalacePort]:
             eigensolver_ksp_tol=info.get("eigensolver_ksp_tol"),
             eigensolver_max_size=info.get("eigensolver_max_size"),
             eigensolver_verbose=info.get("eigensolver_verbose"),
+            eigensolver_max_its=info.get("eigensolver_max_its"),
+            eigensolver_complex_coarse_solve=info.get(
+                "eigensolver_complex_coarse_solve"
+            ),
             modes=tuple(int(m) for m in info.get("modes") or ()),
             excite_modes=info.get("excite_modes", "active"),
             pilot_paths={

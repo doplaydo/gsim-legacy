@@ -578,11 +578,29 @@ def run_boolean_pipeline(entities: list[Entity]) -> dict[str, int]:
                     if entity.name not in surf_to_names[btag]:
                         surf_to_names[btag].append(entity.name)
 
+    # Faces inside a cavity.  A wire that enters its pad cuts the face of the
+    # pad, and the piece inside the wire has only cavity volumes beside it.
+    # Those are not in the mesh file, so the piece must not be there either.
+    cavity_volumes = {
+        int(tag)
+        for entity in vol_entities
+        if not entity.volume_group
+        for dim, tag in entity.dimtags
+        if dim == 3
+    }
+    buried_surfs = {
+        stag
+        for stag in surf_to_names
+        if (beside := {int(tag) for tag in gmsh.model.getAdjacencies(2, stag)[0]})
+        and beside <= cavity_volumes
+        and len(beside) > 1
+    }
+
     # 3. 2D entities keep their own name
     surf_entities = [e for e in entities if e.dim == 2 and e.dimtags]
-    assigned_surfs: set[int] = set()
+    assigned_surfs: set[int] = set(buried_surfs)
     for entity in surf_entities:
-        tags = [t for d, t in entity.dimtags if d == 2]
+        tags = [t for d, t in entity.dimtags if d == 2 and t not in buried_surfs]
         if tags:
             gmsh.model.addPhysicalGroup(2, tags, name=entity.name)
             assigned_surfs.update(tags)
