@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import gdsfactory as gf
@@ -541,7 +542,7 @@ def test_preview_bend_resolution_controls_faceting():
         wirebond_surface_mesh(wirebond, bend_resolution=0)
 
 
-def test_wirebond_preview_plot_and_exports(tmp_path):
+def _preview_sim(tmp_path: Path) -> DrivenSim:
     component = _pads_component()
     sim = DrivenSim()
     sim.set_output_dir(tmp_path / "sim")
@@ -554,6 +555,15 @@ def test_wirebond_preview_plot_and_exports(tmp_path):
         diameter=15.0,
         conductor_model="surface_impedance",
     )
+    return sim
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="PyVista off-screen rendering is unstable on Windows CI",
+)
+def test_wirebond_preview_plot(tmp_path):
+    sim = _preview_sim(tmp_path)
     image = tmp_path / "wirebonds.png"
     sim.plot_wirebonds_3d(
         output=image,
@@ -563,6 +573,9 @@ def test_wirebond_preview_plot_and_exports(tmp_path):
     assert image.exists()
     assert image.stat().st_size > 0
 
+
+def test_wirebond_preview_exports(tmp_path):
+    sim = _preview_sim(tmp_path)
     stl = sim.export_wirebonds_3d(tmp_path / "wirebonds.stl")
     assert stl.exists()
     assert stl.stat().st_size > 0
