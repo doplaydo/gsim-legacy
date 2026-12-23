@@ -35,6 +35,8 @@ _SKIN_THRESHOLD = 8.0
 # Corners shallower than this are merged away: their fillet arc would be a
 # tiny sliver curve that ruins the surface mesh.
 _MIN_FILLET_TURN_DEG = 10.0
+# A wire end this close to a conductor sheet (um) lands on it.
+_LANDING_TOL = 1e-6
 
 
 @dataclass
@@ -362,7 +364,13 @@ def lookup_conductivity(
         sigma = entry.get("conductivity")
     elif entry is not None:
         sigma = getattr(entry, "conductivity", None)
-    if isinstance(sigma, list):
+    if isinstance(sigma, (list, tuple)):
+        if len(set(sigma)) > 1:
+            raise ValueError(
+                f"Wirebond material {material!r} has the diagonal conductivity "
+                f"{list(sigma)}. A wire bends, so the axes of the tensor do not "
+                "follow it. Give the wire a material with a scalar conductivity."
+            )
         sigma = sigma[0] if sigma else None
     if sigma is None:
         material_props = get_material_properties(material)
@@ -704,6 +712,40 @@ def resolve_wirebonds(
     if duplicates:
         raise ValueError(f"Duplicate wirebond names: {sorted(duplicates)}.")
     return resolved
+
+
+def check_planar_landings(
+    resolved: Sequence[ResolvedWirebond], stack: LayerStack
+) -> None:
+    """Reject a wire that does not reach the sheet of a planar conductor.
+
+    With ``planar_conductors=True`` a conductor is a sheet at the bottom of its
+    layer, and a wire lands on the top of the layer unless its anchor has a
+    ``z``. The gap between the two would leave the wire open.
+
+    Args:
+        resolved: The wirebonds of the mesh.
+        stack: The layer stack of the mesh.
+
+    Raises:
+        ValueError: If the end of a wire is above the sheet it should land on.
+    """
+    for wirebond in resolved:
+        for end, anchor, layer_name in (
+            ("start", wirebond.start, wirebond.start_layer),
+            ("end", wirebond.end, wirebond.end_layer),
+        ):
+            layer = stack.layers.get(layer_name) if layer_name else None
+            if layer is None or layer.layer_type != "conductor":
+                continue
+            gap = float(anchor[2]) - wirebond.embed_depth - float(layer.zmin)
+            if gap > _LANDING_TOL:
+                raise ValueError(
+                    f"Wirebond {wirebond.name!r}: with planar_conductors=True the "
+                    f"layer {layer_name!r} is a sheet at z={layer.zmin:g} um, and "
+                    f"the {end} of the wire is {gap:g} um above it. Give the anchor "
+                    f"z={layer.zmin:g} or mesh with planar_conductors=False."
+                )
 
 
 def _loop_basis(start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1122,6 +1164,7 @@ def add_wirebond_occ(kernel, resolved: ResolvedWirebond) -> list[int]:
 __all__ = [
     "ResolvedWirebond",
     "add_wirebond_occ",
+    "check_planar_landings",
     "lookup_conductivity",
     "resolve_wirebond",
     "resolve_wirebonds",

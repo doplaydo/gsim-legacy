@@ -17,7 +17,10 @@ from gsim.palace import DrivenSim, ElectrostaticSim, WirebondAnchor, WirebondCon
 from gsim.palace.mesh.generator import generate_mesh
 from gsim.palace.mesh.nets import extract_nets
 from gsim.palace.mesh.wirebond import (
+    ResolvedWirebond,
     add_wirebond_occ,
+    check_planar_landings,
+    lookup_conductivity,
     resolve_wirebond,
     resolve_wirebonds,
     skin_depth_um,
@@ -25,7 +28,7 @@ from gsim.palace.mesh.wirebond import (
     wirebond_surface_mesh,
     wirebond_waypoints_2d,
 )
-from gsim.palace.models import DrivenConfig
+from gsim.palace.models import CrossSectionPlaneConfig, DrivenConfig
 
 
 def _stack(*, thickness: float = 20.0) -> LayerStack:
@@ -991,3 +994,55 @@ def test_wirebond_conductivity_falls_back_to_builtin_material(
         entry for entry in entries if info["phys_group"] in entry["Attributes"]
     )
     assert entry["Conductivity"] == pytest.approx(4.1e7)
+
+
+def _resolved(**overrides) -> list[ResolvedWirebond]:
+    return resolve_wirebonds([_wirebond(**overrides)], _stack())
+
+
+def test_a_wire_above_the_sheet_of_a_planar_conductor_is_rejected(tmp_path):
+    """The sheet is at the bottom of the layer and the wire lands on its top."""
+    with pytest.raises(ValueError, match=r"start of the wire is 1 um above it"):
+        generate_mesh(
+            _pads_component(),
+            _stack(),
+            [],
+            tmp_path,
+            wirebonds=[_wirebond()],
+            planar_conductors=True,
+        )
+
+
+def test_a_wire_that_reaches_the_sheet_of_a_planar_conductor_is_accepted():
+    at_sheet = {
+        "start": WirebondAnchor(0.0, 0.0, z=0.0, gds_layer=(1, 0)),
+        "end": WirebondAnchor(500.0, 0.0, z=0.0, gds_layer=(1, 0)),
+    }
+    check_planar_landings(_resolved(**at_sheet), _stack())
+    check_planar_landings(_resolved(embed_depth=1.0), _stack())
+    with pytest.raises(ValueError, match=r"end of the wire is 1 um above it"):
+        check_planar_landings(_resolved(start=at_sheet["start"]), _stack())
+
+
+def test_electrostatic_cross_section_rejects_wirebonds(tmp_path):
+    with pytest.raises(ValueError, match="not supported in 2D cross-section meshes"):
+        generate_mesh(
+            _pads_component(),
+            _stack(),
+            [],
+            tmp_path,
+            simulation_type="electrostatic",
+            cross_section=CrossSectionPlaneConfig(axis="x", value=0),
+            wirebonds=[_wirebond()],
+            planar_conductors=True,
+        )
+
+
+def test_diagonal_conductivity_of_a_wire_is_rejected():
+    materials = {
+        "wire": {"conductivity": [1e7, 2e7, 3e7]},
+        "equal": {"conductivity": [1e7, 1e7, 1e7]},
+    }
+    with pytest.raises(ValueError, match="diagonal conductivity"):
+        lookup_conductivity("wire", materials=materials)
+    assert lookup_conductivity("equal", materials=materials) == 1e7
