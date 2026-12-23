@@ -1375,6 +1375,25 @@ def test_gdm_must_be_hypot_of_adm_and_fdm():
         _refused(doc, r"comparisons\[0\]\.fsv\.gdm\.pointwise", "hypot")
 
 
+def test_gdm_may_differ_from_hypot_by_one_step():
+    # The last bit of hypot depends on the platform that wrote the file.
+    x = np.linspace(0.0, 1.0, N)
+    fsv = fsv_comparison(np.sin(6 * x) + 2, np.cos(5 * x) + 2, x1=x, x2=x)
+    comparison = Comparison(quantity="t", reference="meas", fsv=fsv)
+    base = make_record(comparisons=[comparison]).to_dict()
+    for direction in (-np.inf, np.inf):
+        doc = copy.deepcopy(base)
+        moved = fsv.gdm.pointwise
+        for steps in (1, 2):
+            moved = np.nextafter(moved, direction)
+            gdm = vr._measure(moved.copy(), fsv.threshold)
+            doc["comparisons"][0]["fsv"]["gdm"] = vr._measure_dict("gdm", gdm)
+            if steps == 1:
+                assert ValidationRecord.from_dict(doc).to_dict() == doc
+            else:
+                _refused(doc, r"comparisons\[0\]\.fsv\.gdm\.pointwise", "hypot")
+
+
 def test_record_level_checks_rerun_on_load(tmp_path):
     _fails(
         tmp_path,

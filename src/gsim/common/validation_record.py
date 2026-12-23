@@ -1372,7 +1372,11 @@ def _fsv_from(where: str, doc: object) -> FSVComparison:
         for name in ("gdm", "adm", "fdm")
     }
     expected_gdm = np.hypot(measures["adm"].pointwise, measures["fdm"].pointwise)
-    if not np.array_equal(measures["gdm"].pointwise, expected_gdm):
+    # hypot is not correctly rounded, so its last bit depends on the platform.
+    gdm = measures["gdm"].pointwise
+    low = np.nextafter(expected_gdm, -np.inf)
+    high = np.nextafter(expected_gdm, np.inf)
+    if not ((low <= gdm) & (gdm <= high)).all():
         _fail(
             _join(_join(where, "gdm"), "pointwise"),
             "differs from hypot(adm.pointwise, fdm.pointwise); the file was "
@@ -1675,8 +1679,10 @@ def write_validation_record(
     derived must equal a recomputation exactly, or the read fails: ``mean``,
     ``histogram``, ``grade`` and ``spread`` of each measure from ``pointwise``
     and ``threshold``; the GDM ``pointwise`` from ``hypot`` of the ADM and FDM
-    ``pointwise``; ``step_change`` from ``pointwise_step_change``; and
-    ``converged_level`` from ``change_from_finest`` and ``tol``. Entries of
+    ``pointwise``, within one step of the float format because the last bit of
+    ``hypot`` depends on the platform; ``step_change`` from
+    ``pointwise_step_change``; and ``converged_level`` from
+    ``change_from_finest`` and ``tol``. Entries of
     ``change_from_finest`` must be non-negative, the next to last must equal
     the last ``step_change``, and, when no sample is masked, each level, the
     next one and the finest must satisfy the triangle inequality. With or
