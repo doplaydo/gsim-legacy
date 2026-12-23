@@ -40,6 +40,7 @@ import math
 import warnings
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -53,6 +54,9 @@ from gsim.common.materials.si_li_293k import li_coefficients
 # Dispersion model types that are defined in the wavelength/optical domain.
 # When one of them is selected the base (RF) conductivity is dropped.
 _OPTICAL_MODEL_TYPES = ("sellmeier", "cauchy", "lorentzian")
+
+# Folder of the gsim package: a warning about a caller's input skips its frames.
+_GSIM_ROOT = str(Path(__file__).resolve().parents[2])
 
 # Prefix of ``ResolvedMaterial.validity_note`` when no model covers the request
 # (lets ``resolve_material_at_wavelength`` avoid warning a second time).
@@ -551,7 +555,9 @@ class MaterialProperties(BaseModel):
         if self.material_axes is not None:
             d["material_axes"] = self.material_axes
         if self.dispersion_models:
-            d["dispersion_models"] = [m.model_dump() for m in self.dispersion_models]
+            d["dispersion_models"] = [
+                m.model_dump(mode="json") for m in self.dispersion_models
+            ]
         for key in THERMAL_FIELDS:
             value = getattr(self, key)
             if value is not None:
@@ -1248,7 +1254,8 @@ def _warn_material_spelling(name: str, registered: str) -> None:
         f"Matching material {name!r} to {registered!r} by case or whitespace is "
         f"deprecated. Use the exact name {registered!r} or a declared alias.",
         DeprecationWarning,
-        stacklevel=4,
+        # The warning belongs to the caller of gsim, whatever the depth.
+        skip_file_prefixes=(_GSIM_ROOT,),
     )
 
 
@@ -1273,6 +1280,21 @@ def _material_key(
     (key,) = matches
     _warn_material_spelling(name, key)
     return key
+
+
+def _other_materials(
+    name: str, declared: Collection[str], cards: Collection[str]
+) -> set[str]:
+    """Names that an override for *name* must not be read from.
+
+    Every name that a layer or a region declares is a material of its own, and
+    so is every card of the stack, except the card that *name* is an alias of:
+    an override given under the key of that card is an override of *name*.
+    """
+    target = MATERIAL_ALIASES.get(name, name)
+    return set(declared) | {
+        card for card in cards if MATERIAL_ALIASES.get(card, card) != target
+    }
 
 
 def _resolve_material_overrides[T](
@@ -1599,7 +1621,9 @@ def thermal_properties(
             with contextlib.suppress(ValidationError):
                 sources.append(MaterialProperties.model_validate(stack_entry))
         override = _get_material_entry(
-            overrides, material, reserved=declared_names.union(stack_entries)
+            overrides,
+            material,
+            reserved=_other_materials(material, declared_names, stack_entries),
         )
         if override is not None:
             sources.append(

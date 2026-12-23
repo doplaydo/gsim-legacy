@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -158,6 +159,32 @@ class TestThermalPropertiesHelper:
             thermal_properties("polymer", stack, overrides).thermal_conductivity == 2.0
         )
 
+    def test_override_under_the_card_an_alias_points_to(self):
+        # The layer says "Si" and the stack keeps its card under "silicon".
+        stack = _stack_with({"silicon": {"thermal_conductivity": 90.0}})
+        stack.dielectrics = [{"name": "core", "material": "Si"}]
+        overrides = {"silicon": {"thermal_conductivity": 5.0}}
+        assert thermal_properties("Si", stack).thermal_conductivity == 90.0
+        assert thermal_properties("Si", stack, overrides).thermal_conductivity == 5.0
+
+    def test_override_of_an_alias_target_that_is_a_material_of_the_stack(self):
+        # Both names are in use, so the override is only for its own.
+        stack = _stack_with(
+            {
+                "Si": {"thermal_conductivity": 80.0},
+                "silicon": {"thermal_conductivity": 90.0},
+            }
+        )
+        stack.dielectrics = [
+            {"name": "core", "material": "Si"},
+            {"name": "substrate", "material": "silicon"},
+        ]
+        overrides = {"silicon": {"thermal_conductivity": 5.0}}
+        assert thermal_properties("Si", stack, overrides).thermal_conductivity == 80.0
+        assert (
+            thermal_properties("silicon", stack, overrides).thermal_conductivity == 5.0
+        )
+
     def test_a_record_can_be_given_directly(self):
         props = thermal_properties(MaterialProperties(thermal_conductivity=3.0))
         assert props.thermal_conductivity == pytest.approx(3.0)
@@ -267,3 +294,9 @@ class TestPalaceConfigIgnoresThermalFields:
         text = config_path.read_text()
         for key in ("thermal_conductivity", "specific_heat", "mass_density", "dn_dT"):
             assert key not in text
+
+
+def test_the_spelling_warning_points_at_the_caller():
+    with pytest.warns(DeprecationWarning, match="by case or whitespace") as caught:
+        thermal_properties("SILICON")
+    assert {Path(w.filename).name for w in caught} == {Path(__file__).name}

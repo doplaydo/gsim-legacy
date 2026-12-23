@@ -49,6 +49,7 @@ from gsim.common.stack.materials import (
     MaterialProperties,
     ThermalProperties,
     _get_material_entry,
+    _other_materials,
     get_material_properties,
     thermal_properties,
 )
@@ -833,10 +834,13 @@ class Simulation:
         """Material records carrying this run's optical overrides."""
         records: dict[str, Any] = {}
         region_names = set(mesh.region_material.values())
-        used_names = region_names | self._stack.materials.keys()
         for material in region_names:
             override = _get_material_entry(
-                self.materials.overrides, material, reserved=used_names
+                self.materials.overrides,
+                material,
+                reserved=_other_materials(
+                    material, region_names, self._stack.materials
+                ),
             )
             if override is None:
                 continue

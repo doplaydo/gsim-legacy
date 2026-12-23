@@ -19,6 +19,7 @@ from shapely import STRtree, buffer, make_valid
 from shapely.ops import unary_union
 
 from gsim.common.polygon import layer_level_region
+from gsim.palace._margins import Margin, as_margin_pair
 from gsim.palace.ports.config import PortType
 from gsim.palace.ports.modes import same_face_pairs
 
@@ -183,8 +184,8 @@ def resolve_dielectric_regions(
     margin_x: float,
     margin_y: float | None = None,
     air_margin: float = 0.0,
-    airbox_margin_x: float | None = None,
-    airbox_margin_y: float | None = None,
+    airbox_margin_x: Margin | None = None,
+    airbox_margin_y: Margin | None = None,
     airbox_z_above: float | None = None,
     airbox_z_below: float | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -194,6 +195,9 @@ def resolve_dielectric_regions(
     This is the source of truth for background dielectric boxes in Palace
     meshing. It is shared by both 3D and native 2D mesh builders so stack
     material selection stays consistent across solvers.
+
+    ``airbox_margin_x`` / ``airbox_margin_y`` are a number (both sides) or a
+    ``(low, high)`` pair: the airbox spans ``xmin - low`` to ``xmax + high``.
 
     With a *symmetry_plane*, the full-model regions are cut at the plane and
     regions that end up empty are dropped. A plane outside the domain raises
@@ -210,6 +214,8 @@ def resolve_dielectric_regions(
         airbox_z_above = air_margin
     if airbox_z_below is None:
         airbox_z_below = air_margin
+    ax_low, ax_high = as_margin_pair(airbox_margin_x)
+    ay_low, ay_high = as_margin_pair(airbox_margin_y)
 
     xmin0, ymin0, xmax0, ymax0 = geometry.bbox
     xmin_air = xmin0 - margin_x
@@ -220,8 +226,10 @@ def resolve_dielectric_regions(
     use_airbox = any(
         m > 0.0
         for m in (
-            airbox_margin_x,
-            airbox_margin_y,
+            ax_low,
+            ax_high,
+            ay_low,
+            ay_high,
             airbox_z_above,
             airbox_z_below,
         )
@@ -281,10 +289,10 @@ def resolve_dielectric_regions(
             DielectricRegion(
                 name="airbox",
                 material="airbox",
-                xmin=xmin_air - airbox_margin_x,
-                ymin=ymin_air - airbox_margin_y,
-                xmax=xmax_air + airbox_margin_x,
-                ymax=ymax_air + airbox_margin_y,
+                xmin=xmin_air - ax_low,
+                ymin=ymin_air - ay_low,
+                xmax=xmax_air + ax_high,
+                ymax=ymax_air + ay_high,
                 zmin=z_min_all - airbox_z_below,
                 zmax=z_max_all + airbox_z_above,
             )
@@ -1621,8 +1629,8 @@ def add_dielectrics(
     margin_x: float,
     margin_y: float | None = None,
     air_margin: float = 0.0,
-    airbox_margin_x: float | None = None,
-    airbox_margin_y: float | None = None,
+    airbox_margin_x: Margin | None = None,
+    airbox_margin_y: Margin | None = None,
     airbox_z_above: float | None = None,
     airbox_z_below: float | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -1643,9 +1651,11 @@ def add_dielectrics(
         margin_y: Y margin around design (um). Defaults to margin_x.
         air_margin: Legacy isotropic extra margin for the surrounding
             airbox (um). Used as a fallback for all airbox directions.
-        airbox_margin_x: Extra x-margin for the enclosing airbox (um).
+        airbox_margin_x: Extra x-margin for the enclosing airbox (um): a
+            number, or ``(low, high)`` for the -x and +x sides.
             Falls back to *air_margin* when None.
-        airbox_margin_y: Extra y-margin for the enclosing airbox (um).
+        airbox_margin_y: Extra y-margin for the enclosing airbox (um): a
+            number, or ``(low, high)`` for the -y and +y sides.
             Falls back to *air_margin* when None.
         airbox_z_above: Extra +z margin for the enclosing airbox (um).
             Falls back to *air_margin* when None.
@@ -1694,8 +1704,8 @@ def resolve_mesh_domain_bounds(
     margin_x: float,
     margin_y: float | None = None,
     air_margin: float = 0.0,
-    airbox_margin_x: float | None = None,
-    airbox_margin_y: float | None = None,
+    airbox_margin_x: Margin | None = None,
+    airbox_margin_y: Margin | None = None,
     airbox_z_above: float | None = None,
     airbox_z_below: float | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -1736,8 +1746,8 @@ def _resolve_full_domain_bounds(
     margin_x: float,
     margin_y: float | None,
     air_margin: float,
-    airbox_margin_x: float | None,
-    airbox_margin_y: float | None,
+    airbox_margin_x: Margin | None,
+    airbox_margin_y: Margin | None,
     airbox_z_above: float | None,
     airbox_z_below: float | None,
 ) -> tuple[float, float, float, float, float, float]:
@@ -1753,6 +1763,8 @@ def _resolve_full_domain_bounds(
         airbox_z_above = air_margin
     if airbox_z_below is None:
         airbox_z_below = air_margin
+    ax_low, ax_high = as_margin_pair(airbox_margin_x)
+    ay_low, ay_high = as_margin_pair(airbox_margin_y)
 
     xmin0, ymin0, xmax0, ymax0 = geometry.bbox
     xmin_air = xmin0 - margin_x
@@ -1763,8 +1775,10 @@ def _resolve_full_domain_bounds(
     use_airbox = any(
         m > 0.0
         for m in (
-            airbox_margin_x,
-            airbox_margin_y,
+            ax_low,
+            ax_high,
+            ay_low,
+            ay_high,
             airbox_z_above,
             airbox_z_below,
         )
@@ -1783,11 +1797,11 @@ def _resolve_full_domain_bounds(
 
     if use_airbox:
         return (
-            xmin_air - airbox_margin_x,
-            ymin_air - airbox_margin_y,
+            xmin_air - ax_low,
+            ymin_air - ay_low,
             z_min_all - airbox_z_below,
-            xmax_air + airbox_margin_x,
-            ymax_air + airbox_margin_y,
+            xmax_air + ax_high,
+            ymax_air + ay_high,
             z_max_all + airbox_z_above,
         )
 
@@ -2387,8 +2401,8 @@ def wave_port_face(
         y), and whether the symmetry plane cut it.
 
     Raises:
-        ValueError: For a ``max_size`` port without domain bounds, or a face in
-            the removed half of the symmetry plane.
+        ValueError: For a ``max_size`` or ``full_height`` port without domain
+            bounds, or a face in the removed half of the symmetry plane.
     """
     x, y = port.center
     hw = port.width / 2
@@ -2412,6 +2426,16 @@ def wave_port_face(
         # Backward-compatible fallback when 3D bounds are unavailable.
         zmin = layer_zmin
         zmax = layer_zmax
+    elif port.full_height:
+        # The air box is not part of the layer stack, so the clamp below would
+        # cap the face just above the top metal, as a PEC lid in the port
+        # eigenproblem.
+        if domain_bounds is None:
+            raise ValueError(
+                f"Port '{port.name}' has full_height=True but "
+                "domain bounds were not provided to add_ports()"
+            )
+        _, _, zmin, _, _, zmax = domain_bounds
     else:
         zmin = zmin - port.z_margin
         zmax = zmax + port.z_margin
@@ -2954,6 +2978,7 @@ def add_ports(
                 port_info.append(
                     {
                         "portnumber": port_num,
+                        "name": port.name,
                         "type": "waveport",
                         "width": effective_width,
                         "xmin": xmin,

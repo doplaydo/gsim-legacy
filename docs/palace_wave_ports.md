@@ -88,13 +88,14 @@ config_path = sim.write_config()
 print(result.port_info)  # the face of every port: xmin, xmax, ymin, ymax, zmin, zmax in um
 ```
 
-`add_wave_port(name, *, layer, mode=1, max_size=False, z_margin=0.0, lateral_margin=0.0, offset=0.0, excited=True, ...)`:
+`add_wave_port(name, *, layer, mode=1, max_size=False, full_height=False, z_margin=0.0, lateral_margin=0.0, offset=0.0, excited=True, ...)`:
 
 | Argument | What it does |
 | --- | --- |
 | `name` | The name of a gdsfactory port of the component. Its centre, width and orientation place the face. |
 | `layer` | The stack layer whose z range sets the height of the face, before the margins. |
 | `max_size` | The face fills the whole side of the domain, whatever the port centre. Overrides the two margins. |
+| `full_height` | The face spans the domain in z and keeps its finite width, for several ports on one side. `max_size` wins over it. |
 | `z_margin`, `lateral_margin` | Widen a finite face by this many um above and below the layer, and to each side of the port width. |
 | `mode` | The Palace mode number, counted from 1, that this port drives and terminates. |
 | `offset` | Written as the Palace `Offset` of the port, the de-embedding distance in um (default 0). |
@@ -112,6 +113,21 @@ mode solve: widen the face with `lateral_margin` and `z_margin`, or use `max_siz
 With `margin_x=0.0` the port faces are the end faces of the domain. gsim does not refuse a larger `margin_x`: `validate_config()`
 passes and the mesh is built with the face at the end of the line, inside the domain. What Palace does with a wave-port face
 that is not on the domain boundary was not run for this page; follow the notebooks and use `margin_x=0.0`.
+
+### Margins per side
+
+A conductor that touches a side wall of the PEC box without a port on that wall is shorted to the box, and the 2D port
+eigenproblem then finds only an evanescent mode (Palace logs `Wave port ... selected an evanescent mode`). So give every side
+without a port a margin, and use `0` only on the sides the ports face. `margin_x` and `margin_y` of `set_airbox()` take a
+float for both sides of the axis, or a `(low, high)` tuple: `low` pads the -x (-y) side and `high` the +x (+y) side. A corner
+whose ports face -y and +x needs `0` on exactly those two sides:
+
+```python
+sim.set_airbox(margin_x=(50.0, 0.0), margin_y=(0.0, 50.0), z_above=100.0, z_below=100.0)
+```
+
+The domain is then `[xmin - 50, xmax]` by `[ymin, ymax + 50]` around the layout, and a `max_size` port that sits at the -y or +x edge of the
+layout lies on a face of the domain. A float keeps its meaning (both sides equal), and two equal sides are stored as the float.
 
 ## 3. The outer wall is PEC by default
 

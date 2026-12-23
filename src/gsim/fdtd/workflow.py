@@ -13,7 +13,6 @@ from typing import Any, Self
 import gdsfactory as gf
 from pdk_schema import Index, ScalarValue
 
-from gsim.common.cloud import CloudJobMixin
 from gsim.common.materials import (
     MaterialResolutionError,
     MaterialSnapshot,
@@ -39,6 +38,7 @@ from gsim.fdtd.api import (
     Solver,
     SourceType,
 )
+from gsim.fdtd.cloud import CloudWorkflowMixin
 from gsim.fdtd.domain_geometry import resolve_domain_geometry
 from gsim.fdtd.fiber_medium import resolve_fiber_media
 from gsim.fdtd.mesh import generate_mesh
@@ -136,7 +136,7 @@ def _constant_material_card(name: str, refractive_index: float) -> Any:
     )
 
 
-class Simulation(CloudJobMixin, VisualizationMixin):
+class Simulation(CloudWorkflowMixin, VisualizationMixin):
     """Configure, serialize, and run a GDSFactory FDTD simulation."""
 
     _cloud_job_type = "fdtd"
@@ -324,9 +324,12 @@ class Simulation(CloudJobMixin, VisualizationMixin):
         if xy:
             if z_um is None:
                 low, high = resolved.bounds[0][2], resolved.bounds[1][2]
-                if self.domain.clip_geometry and self.domain.z_bounds is not None:
-                    low = max(low, self.domain.z_bounds[0])
-                    high = min(high, self.domain.z_bounds[1])
+                z_bounds = (
+                    self.domain.explicit_z_bounds if self.domain.clip_geometry else None
+                ) or resolved.port_z_bounds
+                if z_bounds is not None:
+                    low = max(low, z_bounds[0])
+                    high = min(high, z_bounds[1])
                 z_um = (low + high) / 2
             component = resolved.component
             planes.append(
@@ -347,7 +350,7 @@ class Simulation(CloudJobMixin, VisualizationMixin):
             if resolve_monitor_name(plane.name, existing_names) in existing_names:
                 raise ValueError(f"monitor {plane.name!r} already exists")
             existing_names.add(plane.name)
-        if self.domain.clip_geometry:
+        if self.domain.clip_geometry or resolved.port_z_bounds is not None:
             bounds = self._background_bounds_nm()
             for plane in planes:
                 monitor_region_nm(plane, bounds, warn=False)
@@ -461,12 +464,14 @@ class Simulation(CloudJobMixin, VisualizationMixin):
         return snapshots
 
     def _prepare_upload_dir(self) -> Path:
-        """Write the cloud artifacts to a fresh staging directory."""
+        """Write the selected run mode using the shared cloud lifecycle."""
         directory = Path(mkdtemp(prefix="fdtd_"))
-        self.write(directory)
+        self.write(directory, dry_run=self._dry_run)
         return directory
 
-    def write(self, output_dir: str | Path) -> SimulationArtifacts:
+    def write(
+        self, output_dir: str | Path, *, dry_run: bool = False
+    ) -> SimulationArtifacts:
         """Write ``mesh.msh`` and ``config.json`` for cloud execution."""
         resolved = self._resolve_geometry()
         if isinstance(self.source, PortSource):
@@ -490,10 +495,16 @@ class Simulation(CloudJobMixin, VisualizationMixin):
             geometry_tolerance_nm=self.geometry.geometry_tolerance_nm,
             x_bounds=self.domain.x_bounds,
             y_bounds=self.domain.y_bounds,
-            z_bounds=self.domain.z_bounds,
+            z_bounds=self.domain.explicit_z_bounds,
             clip_geometry=self.domain.clip_geometry,
         )
         config = self._config(manifest, material_snapshots)
+        config.run.dry_run = dry_run
+        if dry_run:
+            # Bound work on older cloud images that ignore run.dry_run. Their
+            # results are rejected by wait_for_results(), never used as previews.
+            config.run.max_timesteps = 1
+
         resolve_fiber_media(
             config,
             mesh_path,
@@ -502,6 +513,7 @@ class Simulation(CloudJobMixin, VisualizationMixin):
             monitors=self.monitors,
             source=self.source,
         )
+
         config_path.write_text(
             config.model_dump_json(indent=2, exclude_none=True) + "\n",
             encoding="utf8",

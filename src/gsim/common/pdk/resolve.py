@@ -11,6 +11,7 @@ import gdsfactory as gf
 from pdk_schema import MaterialCard
 from shapely import box
 
+from gsim.common.geometry import PortZBounds
 from gsim.common.materials import (
     MaterialResolutionError,
     canonical_material_name,
@@ -223,6 +224,23 @@ def _bounds(
     )
 
 
+def _guided_port_z_bounds(
+    ports: Mapping[str, ResolvedPort], margin_um: float
+) -> tuple[float, float]:
+    """Enclose complete guided cross-sections with clearance on both sides."""
+    edges = [port.z_bounds for port in ports.values() if not port.is_vertical]
+    bounds = [edge for edge in edges if edge is not None]
+    if not bounds or len(bounds) != len(ports):
+        raise UnsupportedPortError(
+            "Port-based Z sizing requires guided ports with resolved heights. "
+            "Set z_bounds explicitly for other layouts."
+        )
+    return (
+        min(lower for lower, _ in bounds) - margin_um,
+        max(upper for _, upper in bounds) + margin_um,
+    )
+
+
 def resolve_passive_pcell(
     component: Any,
     *,
@@ -230,7 +248,7 @@ def resolve_passive_pcell(
     settings: Mapping[str, Any] | None = None,
     wavelength_um: float = 1.55,
     port_layer_map: Mapping[tuple[int, int], str | tuple[str, ...]] | None = None,
-    z_bounds: tuple[float, float] | None = None,
+    z_bounds: tuple[float, float] | PortZBounds | None = None,
     x_bounds: tuple[float, float] | None = None,
     y_bounds: tuple[float, float] | None = None,
 ) -> ResolvedPassivePcell:
@@ -253,7 +271,8 @@ def resolve_passive_pcell(
     lookup. Blanket films fill the requested XY bounds, retaining their exclusion
     masks. Intersecting layers retain their original extrusion profiles; the
     backend clips their solids. Contiguous bands of the same material at an
-    unmapped port contribute to its complete cross-section.
+    unmapped port contribute to its complete cross-section. A PortZBounds
+    value derives the vertical window from the resolved port heights.
     """
     pdk_object, pdk_or_module = _resolve_pdk(pdk)
     resolved_component = _resolve_component(pdk_object, component, settings)
@@ -267,8 +286,14 @@ def resolve_passive_pcell(
             f"Could not evaluate derived layers: {error}"
         ) from error
     clipped_layers: dict[str, tuple[str, ...]] = {}
+    explicit_z_bounds = None if isinstance(z_bounds, PortZBounds) else z_bounds
     layers = _resolved_layers(
-        resolved_component, layer_stack, z_bounds, x_bounds, y_bounds, clipped_layers
+        resolved_component,
+        layer_stack,
+        explicit_z_bounds,
+        x_bounds,
+        y_bounds,
+        clipped_layers,
     )
     project_cards = _resolve_project_cards(pdk_object, pdk_or_module)
     layers = {
@@ -281,6 +306,26 @@ def resolve_passive_pcell(
         )
         for key, layer in layers.items()
     }
+    ports = None
+    port_z_bounds = None
+    if isinstance(z_bounds, PortZBounds):
+        # All guiding bands are retained by a window enclosing the port heights.
+        ports = _resolved_ports(
+            resolved_component, layers, port_layer_map or {}, pdk=pdk_object
+        )
+        port_z_bounds = _guided_port_z_bounds(ports, z_bounds.margin_um)
+        lower, upper = port_z_bounds
+        retained_layers = {}
+        for key, layer in layers.items():
+            axes = material_clipping_axes(
+                layer.geometry, layer, None, None, port_z_bounds
+            )
+            if axes:
+                clipped_layers[key] = (*clipped_layers.get(key, ()), *axes)
+            if layer.z_bounds[0] < upper and layer.z_bounds[1] > lower:
+                retained_layers[key] = layer
+        layers = retained_layers
+
     materials = {}
     for material_name in dict.fromkeys(layer.material for layer in layers.values()):
         try:
@@ -299,9 +344,14 @@ def resolve_passive_pcell(
                 f"Could not resolve material {material_name!r} used by layers "
                 f"{layer_names}: {error}"
             ) from error
-    ports = _resolved_ports(
-        resolved_component, layers, port_layer_map or {}, z_bounds, pdk=pdk_object
-    )
+    if ports is None:
+        ports = _resolved_ports(
+            resolved_component,
+            layers,
+            port_layer_map or {},
+            explicit_z_bounds,
+            pdk=pdk_object,
+        )
     return ResolvedPassivePcell(
         component=resolved_component,
         derived_component=derived_component,
@@ -314,6 +364,7 @@ def resolve_passive_pcell(
         wavelength_um=float(wavelength_um),
         pdk_module=pdk_or_module if pdk_or_module is not pdk_object else None,
         clipped_layers=clipped_layers,
+        port_z_bounds=port_z_bounds,
     )
 
 

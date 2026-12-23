@@ -15,6 +15,7 @@ from gsim.fdtd.api import (
     Monitors,
     PlaneMonitor,
     PortSource,
+    PortZBounds,
     Solver,
 )
 from gsim.fdtd.config import FDTDConfig
@@ -27,6 +28,7 @@ from gsim.fdtd.models import (
     MeshManifest,
     SimulationArtifacts,
 )
+from gsim.fdtd.modes import SourceModeResult
 from gsim.fdtd.normalization import (
     CouplingEfficiencyResult,
     fiber_coupling_efficiency,
@@ -85,10 +87,12 @@ __all__ = [
     "PlaneMonitorResult",
     "PortOutputResults",
     "PortSource",
+    "PortZBounds",
     "SParameterResults",
     "Simulation",
     "SimulationArtifacts",
     "Solver",
+    "SourceModeResult",
     "fiber_coupling_efficiency",
     "gaussian_coupling_efficiency",
     "s_matrix",

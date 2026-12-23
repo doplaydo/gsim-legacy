@@ -151,7 +151,10 @@ def materialize_physical_layers(component: Any, stack: Any) -> PhysicalLayerExpo
         target = layer_map[layer_name]
         target_index = materialized.kcl.layer(*target)
         materialized.shapes(target_index).insert(region)
-        remapped_stack.layers[layer_name].gds_layer = target
+        remapped = remapped_stack.layers[layer_name]
+        remapped.gds_layer = target
+        # The target layer holds the evaluated region: nothing is left to evaluate
+        remapped.set_derived_source(None)
 
     materialized.add_ports(component.ports)
     materialized.copy_child_info(component)

@@ -20,6 +20,7 @@ import builtins
 import csv
 import json
 import logging
+import math
 import re
 import warnings
 from pathlib import Path
@@ -29,6 +30,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from gsim.palace._mode_impedance import complex_mode_impedance, parse_mode_impedances
+from gsim.palace._validation_log import clean_lines, solver_checks
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,6 +38,100 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
+
+
+# PCG prints ``N KSP residual norm ||r||_B = value``; GMRES prints the value
+# directly after ``N (restart R) KSP residual norm``.
+_RESIDUAL = re.compile(
+    r"^(\d+)(?:\s+\(restart \d+\))? KSP residual norm (?:\|\|r\|\|_B = )?(\S+)",
+    flags=re.MULTILINE,
+)
+
+
+class StaticSolverMetrics(TypedDict):
+    """Observed linear-solver metrics for one indexed static excitation."""
+
+    index: int
+    initial_residual: float
+    final_residual: float
+    relative_residual: float
+    iterations: int
+
+
+def load_static_solver_metrics(log: str) -> list[StaticSolverMetrics]:
+    """Read electrostatic field solves from a verbose Palace log.
+
+    The final/initial KSP residual ratio is relative to the right-hand side only
+    when the solve starts from zero. Auxiliary error-estimator solves are excluded.
+    No residual tolerance or mesh-accuracy criterion is assumed. Palace prints the
+    per-iteration residuals only when ``Problem.Verbose`` is at least 2; gsim writes
+    3, so a log from a generated config contains them.
+
+    Magnetostatic excitations have no error-estimator marker, so their residuals
+    cannot be separated from the estimator solve and are rejected rather than
+    silently skipped.
+
+    Args:
+        log: Complete verbose log containing indexed static excitations.
+
+    Returns:
+        Metrics in log order, including repeated indices.
+
+    Raises:
+        ValueError: An indexed field solve is incomplete, failed, ambiguous, or
+            lacks finite residuals with a positive initial norm. A solve that
+            converges at iteration 0 has no initial-to-final pair and is
+            rejected. A log without any indexed electrostatic excitation is
+            rejected, so a wrong or truncated log cannot pass as converged.
+            Magnetostatic excitations are reported as unsupported.
+    """
+    lines = clean_lines(log)
+    if any(
+        re.match(r"It \d+/\d+:\s+(?:Current|FluxLoop) Index\s*=", line)
+        for line in lines
+    ):
+        raise ValueError("Magnetostatic static solves are not supported")
+    blocks = re.split(
+        "^It \\d+/\\d+:\\s+Index\\s*=\\s*(\\d+)[^\\n]*\\n",
+        "\n".join(lines) + "\n",
+        flags=re.MULTILINE,
+    )
+    if len(blocks) < 3:
+        raise ValueError(
+            "No indexed electrostatic solve ('It n/N: Index = ...') in the log"
+        )
+    metrics = []
+    for index, block in zip(blocks[1::2], blocks[2::2], strict=True):
+        field_log = block.split("Updating solution error estimates")[0]
+        core, _ = solver_checks(clean_lines(field_log), estimator_disabled=False)
+        residuals = [
+            (int(iteration), float(value))
+            for iteration, value in re.findall(_RESIDUAL, field_log)
+        ]
+        iterations = re.findall("solver converged in (\\d+) iterations?\\b", field_log)
+        if (
+            core.status != "passed"
+            or len(iterations) != 1
+            or len(residuals) < 2
+            or residuals[0][0] != 0
+            or residuals[-1][0] != int(iterations[0])
+            or (not all(math.isfinite(value) and value >= 0 for _, value in residuals))
+            or (residuals[0][1] <= 0)
+        ):
+            raise ValueError(f"Missing static solver convergence at index {index}")
+        relative = residuals[-1][1] / residuals[0][1]
+        if not math.isfinite(relative):
+            raise ValueError(f"Nonfinite residual ratio at index {index}")
+        metrics.append(
+            StaticSolverMetrics(
+                index=int(index),
+                initial_residual=residuals[0][1],
+                final_residual=residuals[-1][1],
+                relative_residual=relative,
+                iterations=int(iterations[0]),
+            )
+        )
+    return metrics
 
 
 class ModeMetrics(TypedDict):
@@ -509,6 +605,20 @@ class SParams:
             cols[f"S_{to_p}_{from_p}_deg"] = sp.deg
         return pd.DataFrame(cols)
 
+    def _s_matrix_hz(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the frequencies [Hz] and the dense complex S in (f, i, j) order."""
+        n = len(self._port_names)
+        f_hz = self._freq * 1e9
+        S = np.zeros((len(f_hz), n, n), dtype=complex)
+        for i, pi in enumerate(self._port_names):
+            for j, pj in enumerate(self._port_names):
+                if (pi, pj) in self._data:
+                    S[:, i, j] = self._data[(pi, pj)].complex
+                elif (pj, pi) in self._data:
+                    # assume reciprocity: S_ij = S_ji
+                    S[:, i, j] = self._data[(pj, pi)].complex
+        return f_hz, S
+
     def to_skrf(self, z0: float | None = None):
         """Convert to a scikit-rf Network object.
 
@@ -520,23 +630,48 @@ class SParams:
             skrf.Network with frequency in Hz and S-parameters in (f, i, j)
             order; port names and reference impedance are preserved.
         """
-        import numpy as np
         import skrf as rf
 
         z0 = float(z0) if z0 is not None else self.z0
-        n = len(self._port_names)
-        f_hz = self._freq * 1e9
-        S = np.zeros((len(f_hz), n, n), dtype=complex)
-        for i, pi in enumerate(self._port_names):
-            for j, pj in enumerate(self._port_names):
-                if (pi, pj) in self._data:
-                    S[:, i, j] = self._data[(pi, pj)].complex
-                elif (pj, pi) in self._data:
-                    # assume reciprocity: S_ij = S_ji
-                    S[:, i, j] = self._data[(pj, pi)].complex
+        f_hz, S = self._s_matrix_hz()
         network = rf.Network(f=f_hz, s=S, z0=z0, f_unit="Hz")
         network.port_names = list(self._port_names)
         return network
+
+    def to_sax(self):
+        """Convert to a SAX model.
+
+        The model interpolates the real and imaginary parts of the Palace sweep
+        at the ``frequency`` [Hz] it is called with, so it can go into the
+        ``models`` of ``sax.circuit``. Outside the sweep it keeps the value of
+        the nearest end. JAX works in single precision unless
+        ``jax_enable_x64`` is set. Needs ``jax``.
+
+        Returns:
+            A callable ``model(*, frequency=...)`` that returns a dictionary
+            keyed by ``(out_port, in_port)``.
+
+        Example:
+            >>> sax.circuit(netlist=netlist, models={"palace": sparams.to_sax()})
+        """
+        import jax.numpy as jnp
+
+        f_hz, S = self._s_matrix_hz()
+        frequencies = jnp.asarray(f_hz)
+        scattering = jnp.asarray(S)
+        names = tuple(self._port_names)
+
+        def model(*, frequency=frequencies[0]):
+            return {
+                (out_port, in_port): jnp.interp(
+                    frequency, frequencies, scattering[:, i, j].real
+                )
+                + 1j * jnp.interp(frequency, frequencies, scattering[:, i, j].imag)
+                for i, out_port in enumerate(names)
+                for j, in_port in enumerate(names)
+            }
+
+        return model
 
     def write_touchstone(
         self,

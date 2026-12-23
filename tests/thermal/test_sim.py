@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import sys
 from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import Any, cast
 
 import gdsfactory as gf
 import numpy as np
@@ -816,6 +818,22 @@ def test_an_optical_override_skips_an_invalid_stack_entry_like_the_rest():
     sim.solver(mesh_preset="coarse")
     result = sim.solve(wavelength_um=WAVELENGTH)
     assert 15.0 < result.p_pi_mw < 30.0
+
+
+def test_an_optical_override_reaches_a_region_named_by_an_alias():
+    # The layer says "Si", the stack keeps its card under "silicon", and the
+    # override is given under the name of the card.
+    sim = femwell_sim()
+    stack = stack_of(sim)
+    stack.materials["silicon"] = stack.materials.pop("si_core")
+    stack.layers["core"].material = "Si"
+    sim.materials["silicon"] = {"permittivity": 9.0}
+    sim._resolved_stack = stack
+    records = sim._optical_overrides(
+        cast("Any", SimpleNamespace(region_material={"core": "Si"}))
+    )
+    assert records["Si"].permittivity == 9.0
+    assert records["Si"].dispersion_models == []
 
 
 def test_a_setup_change_warns_again_about_a_material_without_dn_dt():

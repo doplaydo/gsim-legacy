@@ -74,6 +74,25 @@ def test_stack_yaml_round_trip_preserves_sidewall_angle(
     assert loaded_stack.layers["metal"].sidewall_angle == sidewall_angle
 
 
+def test_stack_yaml_round_trip_keeps_dispersion_models(layers, tmp_path):
+    """Validity ranges are tuples in the model; the YAML must still load again."""
+    silicon = MATERIALS_DB["silicon"]
+    assert any(m.validity.valid_wavelength for m in silicon.dispersion_models)
+    stack = LayerStack(
+        pdk_name="test",
+        layers={"substrate": layers[0]},
+        materials={"silicon": silicon.to_dict()},
+    )
+    path = tmp_path / "stack.yaml"
+    stack.to_yaml(path)
+
+    loaded = load_stack_yaml(path)
+
+    assert loaded.materials == stack.materials
+    restored = MaterialProperties.model_validate(loaded.materials["silicon"])
+    assert restored.dispersion_models == silicon.dispersion_models
+
+
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_layer_list_rejects_empty_or_duplicate_names(layers, duplicate):
     with pytest.raises(ValueError, match=r"Duplicate|empty"):

@@ -16,6 +16,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
+from gsim.common.polygon import layer_level_region
 from gsim.common.stack import Layer, LayerStack, get_stack, make_doped_materials
 
 if TYPE_CHECKING:
@@ -181,12 +182,7 @@ def extract_xy_polygons(
         if z_cut < layer.zmin - eps or z_cut > layer.zmax + eps:
             continue
 
-        gds_layer = getattr(layer, "gds_layer", None)
-        if gds_layer is None:
-            continue
-        gds_layer_tuple = (int(gds_layer[0]), int(gds_layer[1]))
-
-        shapely_polys = _layer_shapely_polys(component, gds_layer_tuple, dbu)
+        shapely_polys = _level_shapely_polys(component, layer, dbu)
         for poly in shapely_polys:
             if poly.is_empty or poly.area <= eps:
                 continue
@@ -420,12 +416,7 @@ def _extract_line_slice_rectangles(
     if cut_axis == "y":
         rects_xz: list[Rect2D] = []
         for layer_name, layer in layer_stack.layers.items():
-            gds_layer = getattr(layer, "gds_layer", None)
-            if gds_layer is None:
-                continue
-            gds_layer_tuple = (int(gds_layer[0]), int(gds_layer[1]))
-
-            shapely_polys = _layer_shapely_polys(component, gds_layer_tuple, dbu)
+            shapely_polys = _level_shapely_polys(component, layer, dbu)
             if not shapely_polys:
                 continue
 
@@ -459,12 +450,7 @@ def _extract_line_slice_rectangles(
 
     rects_yz: list[RectYZ2D] = []
     for layer_name, layer in layer_stack.layers.items():
-        gds_layer = getattr(layer, "gds_layer", None)
-        if gds_layer is None:
-            continue
-        gds_layer_tuple = (int(gds_layer[0]), int(gds_layer[1]))
-
-        shapely_polys = _layer_shapely_polys(component, gds_layer_tuple, dbu)
+        shapely_polys = _level_shapely_polys(component, layer, dbu)
         if not shapely_polys:
             continue
 
@@ -497,10 +483,28 @@ def _extract_line_slice_rectangles(
     return rects_yz
 
 
+def _level_shapely_polys(component, layer, dbu):
+    """Return the shapely Polygons that one stack level covers.
+
+    A level drawn on a GDS layer gets the polygons of that layer. A level whose
+    layer is a boolean expression (``Layer.derived_source``) gets the evaluated
+    region, as in the 3D mesh: its ``gds_layer`` is only one leaf of it.
+    """
+    gds_layer = getattr(layer, "gds_layer", None)
+    if gds_layer is None:
+        return []
+    source = getattr(layer, "derived_source", None)
+    if source is None:
+        gds_layer_tuple = (int(gds_layer[0]), int(gds_layer[1]))
+        return _layer_shapely_polys(component, gds_layer_tuple, dbu)
+    region = layer_level_region(component, source).dup()
+    # KLayout's default merge can produce self-touching rings
+    region.min_coherence = True
+    return _to_shapely(region.each_merged(), dbu)
+
+
 def _layer_shapely_polys(component, gds_layer_tuple, dbu):
     """Return a list of shapely Polygons for one GDS layer of ``component``."""
-    from shapely.geometry import Polygon
-
     # ``merge=True`` mutates the component and fails for locked @cell instances.
     # We perform geometric union downstream, so request raw polygons here.
     raw = component.get_polygons(layers=(gds_layer_tuple,), merge=False)
@@ -510,23 +514,32 @@ def _layer_shapely_polys(component, gds_layer_tuple, dbu):
     polys: list = []
     for value in raw.values():
         items = list(value) if isinstance(value, list) else [value]
-        for obj in items:
-            exterior, holes = _poly_to_coords(obj, dbu)
-            if exterior is None or len(exterior) < 3:
-                continue
-            try:
-                poly = Polygon(exterior, holes=holes)
-            except (ValueError, TypeError) as err:
-                logger.debug("Skipping invalid polygon: %s", err)
-                continue
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if poly.is_empty:
-                continue
-            if hasattr(poly, "geoms"):
-                polys.extend(poly.geoms)
-            else:
-                polys.append(poly)
+        polys.extend(_to_shapely(items, dbu))
+    return polys
+
+
+def _to_shapely(objects, dbu):
+    """Convert polygon-ish objects to valid shapely Polygons."""
+    from shapely.geometry import Polygon
+
+    polys: list = []
+    for obj in objects:
+        exterior, holes = _poly_to_coords(obj, dbu)
+        if exterior is None or len(exterior) < 3:
+            continue
+        try:
+            poly = Polygon(exterior, holes=holes)
+        except (ValueError, TypeError) as err:
+            logger.debug("Skipping invalid polygon: %s", err)
+            continue
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty:
+            continue
+        if hasattr(poly, "geoms"):
+            polys.extend(poly.geoms)
+        else:
+            polys.append(poly)
     return polys
 
 

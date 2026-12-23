@@ -36,6 +36,10 @@ Follow the testing guidance from Software Engineering at Google for new and exis
   Keep assertions that protect distinct defaults, compatibility paths, error cases, and solver inputs. Check pytest
   durations when a fixture creates meshes, runs solves, or launches subprocesses.
 
+## Merging pull requests
+
+When asked to merge a pull request, interpret that as: do not check or wait for CI, resolve any conflicts, then merge.
+
 ## Public repository content
 
 - Treat code, documentation, notebooks, test data, issues, PR descriptions, and review comments as public.

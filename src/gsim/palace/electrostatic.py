@@ -16,6 +16,7 @@ from pydantic import Field, PrivateAttr
 from gsim.palace.base import _PalaceSimBase
 from gsim.palace.capacitance import CapacitanceMatrices, load_capacitance
 from gsim.palace.models import (
+    CrossSectionPlaneConfig,
     ElectrostaticConfig,
     ElectrostaticSolverConfig,
     TerminalConfig,
@@ -75,6 +76,7 @@ class ElectrostaticSim(_PalaceSimBase):
     absorbing_boundary: bool = False
 
     solver: ElectrostaticSolverConfig = Field(default_factory=ElectrostaticSolverConfig)
+    cross_section: CrossSectionPlaneConfig | None = None
 
     # Internal state
     _configured_terminals: bool = PrivateAttr(default=False)
@@ -98,6 +100,69 @@ class ElectrostaticSim(_PalaceSimBase):
     # -------------------------------------------------------------------------
     # Terminal methods
     # -------------------------------------------------------------------------
+
+    def set_cross_section(
+        self,
+        plane: str | CrossSectionPlaneConfig,
+        *,
+        window: tuple[float, float] | None = None,
+        window_z: tuple[float, float] | None = None,
+    ) -> None:
+        """Extract capacitance from a uniform line's transverse section.
+
+        Conductors must be sheets or meshed with ``planar_conductors=True``.
+        Vias are not supported. The slice has the connectivity of the full
+        layout, so a net can have multiple separate conductor segments and
+        stay one terminal. A conductor in no terminal follows
+        :meth:`set_unassigned_conductors`.
+        Capacitances represent 1 um of line (F for 1 um). Divide by 1e-6 to
+        obtain F/m.
+
+        Superconducting layers, symmetry planes, periodic axes, PEC blocks,
+        ``mesh_grading`` and ``reuse_mesh`` raise a ``ValueError``, when the
+        section is meshed or its config is written. The resource estimate has
+        no fit for electrostatics and is unavailable.
+
+        Args:
+            plane: Transverse plane as ``"x=<value>"`` or ``"y=<value>"``, in um.
+            window: Optional transverse extent in um.
+            window_z: Optional vertical extent in um.
+
+        Raises:
+            ValueError: If the plane is not an x or y plane.
+
+        Example:
+            >>> sim.set_cross_section("x=2", window=(-20, 20), window_z=(-5, 10))
+            >>> sim.mesh(planar_conductors=True, refined_mesh_size=0.4)
+            >>> farad_per_m = sim.load_capacitance(sim.run()).between("A", "B") / 1e-6
+        """
+        config = (
+            plane
+            if isinstance(plane, CrossSectionPlaneConfig)
+            else CrossSectionPlaneConfig.from_spec(plane)
+        )
+        if config.axis not in {"x", "y"}:
+            raise ValueError("Electrostatic sections require an x or y plane")
+        section = CrossSectionPlaneConfig(
+            axis=config.axis,
+            value=config.value,
+            window=window if window is not None else config.window,
+            window_z=window_z if window_z is not None else config.window_z,
+        )
+        self.cross_section = section
+
+    def _config_options(self) -> dict[str, Any]:
+        """The cross-section axis the config generator reads for a 2D section.
+
+        Returns:
+            ``cross_section_axis`` for the keyword arguments of the config
+            generator, ``None`` for a 3D simulation.
+        """
+        return {
+            "cross_section_axis": (
+                self.cross_section.axis if self.cross_section is not None else None
+            )
+        }
 
     def add_terminal(
         self,

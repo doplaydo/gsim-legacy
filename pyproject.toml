@@ -1,6 +1,6 @@
 [project]
 name = "gsim"
-version = "0.11.0"
+version = "0.12.1"
 description = "Electromagnetic simulation for photonics and electronics, powered by GDSFactory."
 readme = "README.md"
 requires-python = "~=3.12.0"
@@ -14,7 +14,9 @@ classifiers = [
 dependencies = [
   "gdsfactory>=9,<10",
   "gdsfactoryplus>=1.8.20,<3",
-  "gmsh",
+  # gmsh 5 writes MSH 4.2 unless told otherwise, which meshio 5.3 cannot read.
+  # femwell writes its meshes with the default format.
+  "gmsh<5",
   "httpx>=0.28.0",
   "meshio>=5.0.0",
   "nbformat>=4.2.0",
@@ -356,7 +358,8 @@ select = ["ALL"]
 convention = "google"
 
 [tool.setuptools.package-data]
-"gsim.fdtd" = ["assets/*.html"]
+"gsim.common.viz" = ["assets/*.html"]
+"gsim.palace" = ["data/*.json"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
