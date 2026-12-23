@@ -134,7 +134,7 @@ def test_the_cited_figures_are_in_the_cited_sources():
     assert "within(0.35)" in lines("tests/tcad/test_solve_runtime.py", 92, 100)
     assert "rel=1e-9" in lines("tests/tcad/test_edge_couples.py", 229, 231)
     assert "1e-14" in lines("docs/api/tcad.md", 303, 304)
-    assert "order: int = 2" in lines("src/gsim/femwell/adapter.py", 378, 378)
+    assert "order: int = 2" in lines("src/gsim/femwell/adapter.py", 362, 362)
 
 
 def test_the_page_is_in_the_navigation_and_the_llms_guides():

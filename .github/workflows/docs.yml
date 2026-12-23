@@ -124,6 +124,7 @@ jobs:
       env:
         GFP_API_KEY: ${{ secrets.GFP_API_KEY }}
         # Kernel config that exports matplotlib figures as SVG.
+
         IPYTHONDIR: ${{ github.workspace }}/scripts/ipython
         NOTEBOOK: ${{ matrix.notebook }}
         FRESH_INDUCTOR: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh_inductor }}
@@ -177,10 +178,11 @@ jobs:
         pattern: notebook-docs-*
         path: docs/nbs
         merge-multiple: true
-    # Executed notebook markdown, kept past the 1-day notebook-docs-* artifacts
     # so other documentation sites can reuse these pages without re-running
     # the simulations.
     - name: Upload executed notebook markdown
+      # Executed notebook markdown, kept past the 1-day notebook-docs-* artifacts
+
       if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
       uses: actions/upload-artifact@v4
       with:

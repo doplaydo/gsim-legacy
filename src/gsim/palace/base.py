@@ -36,6 +36,8 @@ from gsim.palace.models import (
     TerminalConfig,
     TwoTerminalPortConfig,
     WavePortConfig,
+    WirebondAnchor,
+    WirebondConfig,
 )
 from gsim.palace.models.results import (
     SimulationResult,
@@ -246,7 +248,7 @@ def _resolve_pdk_authoritative_stack(
             is configured.
     """
     from gsim.common.pdk import resolve_layer_stack
-    from gsim.common.stack.materials import MATERIAL_ALIASES
+    from gsim.common.stack.materials import MATERIAL_ALIASES, _material_key
     from gsim.palace.stack import build_palace_layer_stack
 
     resolved = resolve_layer_stack(
@@ -257,27 +259,36 @@ def _resolve_pdk_authoritative_stack(
     )
     canonical = build_palace_layer_stack(resolved)
 
-    # Apply material overrides to both canonical names and PDK tokens
-    # that resolve to them. Layers retain their original material token.
-    # Each override is laid over the entry of its token, so a property it
-    # does not set stays as the PDK has it.
+    # Keep authored keys distinct while honoring explicit aliases in the stack.
+    # Layers retain their original material token. Each override is laid over
+    # the entry of its token, so a property it does not set stays as the PDK
+    # has it.
     before = dict(canonical.materials)
     for name, props in materials.items():
-        target = MATERIAL_ALIASES.get(name.lower(), name.lower())
-        matching = [
+        target = MATERIAL_ALIASES.get(name, name)
+        matches = [
             token
             for token in before
-            if MATERIAL_ALIASES.get(token.lower(), token.lower()) == target
+            if token == name
+            or (
+                token not in materials
+                and MATERIAL_ALIASES.get(token, token) == target
+                and (name not in before or token.lower() != name.lower())
+            )
         ]
-        for token in matching:
+        if not matches and name not in before:
+            fallback = _material_key(name, before, reserved=materials)
+            if fallback is not None:
+                matches.append(fallback)
+        for token in matches:
             canonical.materials[token] = _merge_override(before[token], props)
-        own = before.get(name) or next((before[t] for t in matching), None)
+        own = before.get(name) or next((before[t] for t in matches), None)
         canonical.materials[name] = _merge_override(own, props)
 
     # Keep stack free of synthetic air regions; Palace airboxes are
     # generated explicitly from set_airbox().
     canonical.dielectrics = [
-        d for d in canonical.dielectrics if str(d.get("material", "")).lower() != "air"
+        d for d in canonical.dielectrics if d.get("material") not in {"Air", "air"}
     ]
 
     if not canonical.dielectrics and not airbox_config:
@@ -420,7 +431,7 @@ def _resolve_layer_stack(
     # Keep stack free of synthetic air regions; Palace airboxes are
     # generated explicitly from set_airbox().
     built.dielectrics = [
-        d for d in built.dielectrics if str(d.get("material", "")).lower() != "air"
+        d for d in built.dielectrics if d.get("material") not in {"Air", "air"}
     ]
 
     return built
@@ -496,6 +507,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         _stack_kwargs: dict[str, Any]
         _airbox_config: dict[str, Any]
         _pec_blocks: list
+        _wirebonds: list[WirebondConfig]
         _symmetry_planes: list[SymmetryPlaneConfig]
         _impedance_boundaries: list[ImpedanceBoundaryConfig]
         _sheet_impedances: dict[str, SheetImpedanceConfig]
@@ -544,6 +556,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             pec_blocks=self._pec_blocks,
             symmetry_planes=self._symmetry_planes,
             port_configs=_all_ports(self._port_lists()),
+            wirebonds=self._wirebonds,
         )
 
     def _port_lists(self) -> dict[str, list[PortDeclaration]]:
@@ -1316,6 +1329,199 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             )
         )
 
+    def add_wirebond(
+        self,
+        start: Any,
+        end: Any,
+        *,
+        height: float | None = None,
+        profile: Literal["jedec4", "jedec5", "low", "custom"] = "jedec5",
+        alpha_deg: float = 75.0,
+        beta_deg: float = 25.0,
+        waypoints: Sequence[Sequence[float]] | None = None,
+        cross_section: Literal["hex", "oct", "circle", "ribbon"] = "hex",
+        diameter: float = 25.0,
+        n_facets: int | None = None,
+        sizing: Literal["equal_area", "equal_perimeter", "inscribed"] = "equal_area",
+        ribbon_width: float | None = None,
+        ribbon_thickness: float | None = None,
+        material: str = "gold",
+        conductor_model: Literal[
+            "auto", "pec", "surface_impedance", "solve_inside"
+        ] = "auto",
+        embed_depth: float = 0.0,
+        stub_length: float | None = None,
+        fillet_radius: float | None = None,
+        mesh_size: float | None = None,
+        net: str | None = None,
+        start_layer: str | None = None,
+        end_layer: str | None = None,
+        start_z: float | None = None,
+        end_z: float | None = None,
+        name: str | None = None,
+    ) -> str:
+        """Add a 3D wirebond between two landing pads.
+
+        ``start`` and ``end`` can be gdsfactory ports, port names, or explicit
+        ``(x, y, z)`` / ``(x, y)`` coordinates.  Port anchors take their height
+        from the top of the port's stack layer unless ``start_z``/``end_z`` or
+        ``start_layer``/``end_layer`` override it.  The wirebond solid is built
+        in Gmsh OpenCASCADE with a filleted JEDEC centerline and swept
+        cross-section.
+
+        Args:
+            start: Start anchor (port, port name, or coordinates in um).
+            end: End anchor.
+            height: Loop apex above the start anchor (um).
+            profile: ``"jedec4"``, ``"jedec5"``, ``"low"`` or ``"custom"``.
+            alpha_deg: Launch angle from the horizontal.
+            beta_deg: Landing angle from the horizontal.
+            waypoints: Local ``(s, z)`` waypoints for ``profile="custom"``.
+            cross_section: ``"hex"`` (default), ``"oct"``, ``"circle"`` or
+                ``"ribbon"``.
+            diameter: Nominal round-wire diameter (um).
+            n_facets: Optional polygon facet count overriding hex/oct.
+            sizing: Polygon circumradius scaling: equal area (default), equal
+                perimeter, or inscribed on the nominal diameter.
+            ribbon_width: Ribbon width (um), perpendicular to the loop plane.
+            ribbon_thickness: Ribbon thickness (um), in the loop plane.
+            material: Conductor material name.
+            conductor_model: ``"auto"`` picks surface impedance when the wire
+                radius exceeds 8 skin depths at the lowest simulated frequency
+                and ``solve_inside`` otherwise.  ``"auto"`` is resolved when
+                the mesh is built, from the driven ``fmin`` or the eigenmode
+                target; it does not follow a later ``set_driven()`` on its own,
+                so rebuild the mesh after changing the sweep.  ``"pec"`` makes
+                a hollow perfect-conductor boundary.
+            embed_depth: Extra downward landing depth (um).
+            stub_length: Vertical landing stub length (um).
+            fillet_radius: Bend radius (um); must fit the loop segments.
+            mesh_size: Explicit element size on the wire surface (um).
+            net: Optional electrical net or port name for electrostatic
+                extraction (a name from ``sim.nets()``); by default the
+                wirebond follows the nets at its anchors. In layer-mode
+                electrostatic terminals a matching terminal name is also
+                accepted.
+            start_layer: Stack layer for the start anchor when not taken from
+                a port.
+            end_layer: Stack layer for the end anchor.
+            start_z: Explicit start height (um).
+            end_z: Explicit end height (um).
+            name: Optional unique wirebond name; re-adding a name replaces
+                that wirebond and moves it to the end.
+
+        Returns:
+            The wirebond name.
+
+        Example:
+            >>> sim.add_wirebond("chip_signal", "package_signal", height=150.0)
+            'wirebond_0'
+        """
+        if self.simulation_type == "boundarymode":
+            raise ValueError("Wirebonds are not supported in boundary-mode sims.")
+        if name is None:
+            used = {wb.name for wb in self._wirebonds}
+            index = 0
+            while f"wirebond_{index}" in used:
+                index += 1
+            name = f"wirebond_{index}"
+
+        def _anchor(
+            anchor: Any,
+            layer_override: str | None,
+            z_override: float | None,
+            label: str,
+        ) -> WirebondAnchor:
+            if isinstance(anchor, str):
+                component = self.component
+                if component is None:
+                    raise ValueError(
+                        f"Wirebond {label} port {anchor!r} needs a component; "
+                        "call set_geometry() first."
+                    )
+                if anchor not in component.ports:
+                    raise ValueError(
+                        f"Component has no port {anchor!r}. Available ports: "
+                        f"{sorted(map(str, component.ports))}."
+                    )
+                anchor = component.ports[anchor]
+            if hasattr(anchor, "center") and hasattr(anchor, "layer"):
+                center = anchor.center
+                x, y = float(center[0]), float(center[1])
+                gds_layer: tuple[int, int] | None = None
+                layer_attr = getattr(anchor, "layer", None)
+                if layer_attr is not None:
+                    try:
+                        gds_layer = (int(layer_attr[0]), int(layer_attr[1]))
+                    except (TypeError, ValueError, IndexError):
+                        info = getattr(anchor, "layer_info", None)
+                        if info is not None:
+                            gds_layer = (
+                                int(info.layer),
+                                int(getattr(info, "datatype", 0)),
+                            )
+                return WirebondAnchor(
+                    x=x,
+                    y=y,
+                    z=z_override,
+                    layer=layer_override,
+                    gds_layer=gds_layer,
+                )
+            try:
+                coords = tuple(float(value) for value in anchor)
+            except TypeError as error:
+                raise ValueError(
+                    f"Wirebond {label} anchor must be a port, a port name or "
+                    f"coordinates (x, y[, z]); got {anchor!r}."
+                ) from error
+            if len(coords) == 3:
+                if z_override is not None:
+                    raise ValueError(
+                        f"Wirebond {label} got both a 3D anchor and z override."
+                    )
+                z = coords[2]
+            elif len(coords) == 2:
+                z = z_override
+            else:
+                raise ValueError(
+                    f"Wirebond {label} anchor must have two or three coordinates."
+                )
+            if z is None and layer_override is None:
+                raise ValueError(
+                    f"Wirebond {label} needs a z coordinate or a layer to place "
+                    "the anchor: use (x, y, z), start_z/end_z or start_layer/end_layer."
+                )
+            return WirebondAnchor(x=coords[0], y=coords[1], z=z, layer=layer_override)
+
+        config = WirebondConfig(
+            name=name,
+            start=_anchor(start, start_layer, start_z, "start"),
+            end=_anchor(end, end_layer, end_z, "end"),
+            profile=profile,
+            height=height,
+            alpha_deg=alpha_deg,
+            beta_deg=beta_deg,
+            waypoints=[(float(s), float(z)) for s, z in waypoints]
+            if waypoints is not None
+            else None,
+            cross_section=cross_section,
+            diameter=diameter,
+            n_facets=n_facets,
+            sizing=sizing,
+            ribbon_width=ribbon_width,
+            ribbon_thickness=ribbon_thickness,
+            material=material,
+            conductor_model=conductor_model,
+            embed_depth=embed_depth,
+            stub_length=stub_length,
+            fillet_radius=fillet_radius,
+            mesh_size=mesh_size,
+            net=net,
+        )
+        self._wirebonds = [wb for wb in self._wirebonds if wb.name != name]
+        self._wirebonds.append(config)
+        return name
+
     def add_symmetry_plane(
         self,
         axis: Literal["x", "y"] = "y",
@@ -1484,6 +1690,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
     def _electrical_nets(self, geometry: GeometryData, stack: LayerStack) -> Nets:
         """The nets of extracted geometry, named by the electrical ports."""
         from gsim.palace.mesh.nets import extract_nets
+        from gsim.palace.mesh.wirebond import resolve_wirebonds, wirebond_net_links
 
         component = self.component
         ports = [
@@ -1491,7 +1698,19 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             for port in (component.ports if component is not None else [])
             if port.port_type == "electrical"
         ]
-        return extract_nets(geometry, stack, ports)
+        resolved = resolve_wirebonds(
+            self._wirebonds or [],
+            stack,
+            simulation_type=self.simulation_type,
+            driven_config=self._get_problem_settings("driven"),
+            eigenmode_config=self._get_problem_settings("eigenmode"),
+        )
+        return extract_nets(
+            geometry,
+            stack,
+            ports,
+            wirebond_links=wirebond_net_links(resolved),
+        )
 
     def _build_mesh_config(
         self,
@@ -1815,6 +2034,99 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             transparent_groups=transparent_groups,
         )
 
+    def plot_wirebonds_3d(
+        self,
+        *,
+        output: str | Path | None = None,
+        show_edges: bool = False,
+        show_layout: bool = True,
+        show_dielectrics: bool = False,
+        interactive: bool | None = None,
+        mode: Literal["auto", "live", "static"] = "auto",
+        bend_resolution: int = 6,
+        circle_segments: int = 24,
+        layout_opacity: float = 0.55,
+    ) -> None:
+        """Preview wirebonds in non-mesh 3D with PyVista.
+
+        The preview is built from the centerline and cross-section definitions
+        without Gmsh or an FEM mesh. It shows the wirebond arches, optionally
+        with the layout conductor prisms and translucent dielectric slabs.
+        ``bend_resolution`` is the number of straight facets per 90 degrees of
+        bend in the preview; the OpenCASCADE geometry keeps exact arcs.
+
+        Example:
+            >>> sim.plot_wirebonds_3d()
+            >>> sim.plot_wirebonds_3d(interactive=True)
+        """
+        from gsim.palace.wirebond_viz import plot_wirebonds_3d
+
+        plot_wirebonds_3d(
+            self,
+            output=output,
+            show_edges=show_edges,
+            show_layout=show_layout,
+            show_dielectrics=show_dielectrics,
+            interactive=interactive,
+            mode=mode,
+            bend_resolution=bend_resolution,
+            circle_segments=circle_segments,
+            layout_opacity=layout_opacity,
+        )
+
+    def export_wirebonds_3d(
+        self,
+        filename: str | Path,
+        *,
+        show_layout: bool = True,
+        show_dielectrics: bool = False,
+        bend_resolution: int = 6,
+        circle_segments: int = 24,
+    ) -> Path:
+        """Export wirebond preview geometry to a non-mesh 3D file.
+
+        Supported formats are glTF/GLB, STL, OBJ, PLY, and VTP.
+        ``bend_resolution`` sets the straight facets per 90 degrees of bend
+        in the exported preview surface.
+
+        Example:
+            >>> sim.export_wirebonds_3d("wirebond_preview.glb")
+        """
+        from gsim.palace.wirebond_viz import export_wirebonds_3d
+
+        return export_wirebonds_3d(
+            self,
+            filename,
+            show_layout=show_layout,
+            show_dielectrics=show_dielectrics,
+            bend_resolution=bend_resolution,
+            circle_segments=circle_segments,
+        )
+
+    def export_gmsh_geometry(
+        self,
+        filename: str | Path,
+        *,
+        include_layout: bool = True,
+        include_substrate: bool = True,
+    ) -> Path:
+        """Export layout conductors and wirebond solids as Gmsh geometry.
+
+        Writes an OpenCASCADE geometry file such as ``.brep`` or ``.step``
+        that can be opened directly in Gmsh without meshing.
+
+        Example:
+            >>> sim.export_gmsh_geometry("wirebonds.brep")
+        """
+        from gsim.palace.wirebond_viz import export_gmsh_geometry
+
+        return export_gmsh_geometry(
+            self,
+            filename,
+            include_layout=include_layout,
+            include_substrate=include_substrate,
+        )
+
     def plot_3d(
         self,
         *,
@@ -2054,12 +2366,95 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 f"simulations, not {self.simulation_type!r}."
             )
 
+        errors.extend(self._wirebond_validation_errors())
+
         valid = len(errors) == 0
         return ValidationResult(valid=valid, errors=errors, warnings=warnings_list)
 
     # -------------------------------------------------------------------------
     # Internal helpers
     # -------------------------------------------------------------------------
+
+    def _wirebond_validation_errors(self) -> list[str]:
+        """Resolve wirebonds and check their nets and domain before meshing."""
+        if not self._wirebonds:
+            return []
+        if self.simulation_type == "boundarymode":
+            return ["Wirebonds are not supported in boundary-mode simulations."]
+
+        from gsim.palace.mesh.wirebond import resolve_wirebonds, wirebond_domain_error
+
+        try:
+            stack = self._resolve_stack()
+            resolved = resolve_wirebonds(
+                self._wirebonds,
+                stack,
+                simulation_type=self.simulation_type,
+                driven_config=self._get_problem_settings("driven"),
+                eigenmode_config=self._get_problem_settings("eigenmode"),
+            )
+        except (ValueError, OSError) as error:
+            return [f"Wirebonds: {error}"]
+
+        errors: list[str] = []
+        if (
+            self.simulation_type in ("electrostatic", "electrostatics")
+            and self.geometry is not None
+        ):
+            try:
+                nets = self.nets()
+            except Exception as error:
+                errors.append(f"Wirebonds: {error}")
+            else:
+                allowed = {net.name for net in nets} | {
+                    port for net in nets for port in net.ports
+                }
+                if not self._mesh_by_net():
+                    allowed |= {
+                        terminal.name
+                        for terminal in self._terminals
+                        if getattr(terminal, "name", None)
+                    }
+                errors.extend(
+                    f"Wirebond '{wirebond.name}': net {wirebond.config.net!r} "
+                    f"does not name a net or port ({sorted(allowed)})."
+                    for wirebond in resolved
+                    if wirebond.config.net and wirebond.config.net not in allowed
+                )
+
+        component = self.geometry.component if self.geometry else None
+        if component is not None:
+            try:
+                from gsim.palace.mesh.geometry import (
+                    extract_geometry,
+                    resolve_mesh_domain_bounds,
+                )
+
+                geometry = extract_geometry(component, stack)
+                mesh_config = self.mesh_config
+                airbox_cfg = self._airbox_config or {}
+                margin_x, margin_y = self._resolve_domain_margins(mesh_config)
+                symmetry = self._symmetry_planes[0] if self._symmetry_planes else None
+                domain_bounds = resolve_mesh_domain_bounds(
+                    geometry,
+                    stack,
+                    margin_x=margin_x,
+                    margin_y=margin_y,
+                    air_margin=mesh_config.airbox_margin,
+                    airbox_margin_x=airbox_cfg.get("margin_x"),
+                    airbox_margin_y=airbox_cfg.get("margin_y"),
+                    airbox_z_above=airbox_cfg.get("z_above"),
+                    airbox_z_below=airbox_cfg.get("z_below"),
+                    symmetry_plane=symmetry,
+                )
+            except Exception as error:
+                errors.append(f"Wirebonds: cannot check domain bounds: {error}")
+            else:
+                for wirebond in resolved:
+                    domain_error = wirebond_domain_error(wirebond, domain_bounds)
+                    if domain_error is not None:
+                        errors.append(domain_error)
+        return errors
 
     def _multimode_wave_port_errors(self, wave_ports: list[Any]) -> list[str]:
         """Errors that only multimode wave ports can have.
@@ -2428,6 +2823,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             write_config=write_config,
             planar_conductors=mesh_config.planar_conductors,
             pec_blocks=self._pec_blocks or None,
+            wirebonds=self._wirebonds or None,
             absorbing_boundary=self._outer_wall(ports)[0],
             absorbing_order=self.absorbing_order,
             outer_boundary=self.outer_boundary,
@@ -2718,6 +3114,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
                 boundary_mode_config=self._get_problem_settings("boundary_mode"),
                 planar_conductors=mesh_config.planar_conductors,
                 pec_blocks=self._pec_blocks or None,
+                wirebonds=self._wirebonds or None,
                 absorbing_boundary=self._outer_wall(ports)[0],
                 absorbing_order=self.absorbing_order,
                 outer_boundary=self.outer_boundary,
@@ -3011,7 +3408,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         not an input of the mesh, so changing one never invalidates the mesh;
         a warning is logged when this replaces a different setting of this
         simulation), the airbox, the PEC blocks, the symmetry plane,
-        the mesh settings the source's mesh was made with (as
+        the wirebonds, the mesh settings the source's mesh was made with (as
         ``mesh_config``, after presets and auto-sizing) and the port
         declarations. The geometry copy is flat:
         it has the source's polygons and ports but no instances, so it shares
@@ -3038,8 +3435,9 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         Give each simulation its own output directory. The mesh fixes the
         layout and component ports, the stack layers and dielectric regions,
         which materials are air-like, the airbox, the PEC blocks, the
-        symmetry plane and the port geometry. Each ``write_config()`` checks
-        them first and raises ``ValueError`` naming what changed; call
+        symmetry plane, the wirebonds and the port geometry. Each
+        ``write_config()`` checks them first and raises ``ValueError`` naming
+        what changed; call
         ``mesh()`` on this simulation to mesh its current state, or
         ``reuse_mesh(source)`` again to take the source's inputs back,
         Port geometry included.
@@ -3195,6 +3593,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         )
         pec_blocks = [block.model_copy(deep=True) for block in source._pec_blocks]
         symmetry_planes = [p.model_copy(deep=True) for p in source._symmetry_planes]
+        wirebonds = [wb.model_copy(deep=True) for wb in source._wirebonds]
 
         last_ports = copy.deepcopy(source._last_ports)
         port_info = copy.deepcopy(source_result.port_info)
@@ -3232,6 +3631,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             pec_blocks=pec_blocks,
             symmetry_planes=symmetry_planes,
             port_configs=port_configs,
+            wirebonds=wirebonds,
         )
         if changes := describe_changes(recorded, current):
             raise ValueError(
@@ -3304,6 +3704,7 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
         self._airbox_config = airbox_config
         self._pec_blocks = pec_blocks
         self._symmetry_planes = symmetry_planes
+        self._wirebonds = wirebonds
         self._configured_ports = True
         self._last_ports = last_ports
         self._last_mesh_result = mesh_result
@@ -3357,7 +3758,8 @@ class PalaceSimMixin(CloudJobMixin, SolverSettingsMixin):
             raise ValueError(
                 f"This {name} reuses a mesh, and its mesh inputs changed after "
                 f"reuse_mesh(): {', '.join(changes)}. A reused mesh cannot follow "
-                "geometry, stack, airbox, PEC, symmetry or Port geometry changes. "
+                "geometry, stack, airbox, PEC, symmetry, wirebond or Port "
+                "geometry changes. "
                 "Undo the change, call mesh() to mesh this simulation from its "
                 "current state, or call reuse_mesh(source) again to take the "
                 "source's inputs back: every port gets the source's Port "
@@ -4470,6 +4872,7 @@ class _PalaceSimBase(PalaceSimMixin, BaseModel):
     _stack_kwargs: dict[str, Any] = PrivateAttr(default_factory=dict)
     _airbox_config: dict[str, Any] = PrivateAttr(default_factory=dict)
     _pec_blocks: list = PrivateAttr(default_factory=list)
+    _wirebonds: list[WirebondConfig] = PrivateAttr(default_factory=list)
     _symmetry_planes: list[SymmetryPlaneConfig] = PrivateAttr(default_factory=list)
     _impedance_boundaries: list[ImpedanceBoundaryConfig] = PrivateAttr(
         default_factory=list

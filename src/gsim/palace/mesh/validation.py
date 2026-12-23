@@ -601,10 +601,18 @@ def validate_mesh(sim) -> ValidationResult:
 
     has_conductors = bool(groups.get("conductor_surfaces"))
     has_pec = bool(groups.get("pec_surfaces"))
+    has_wirebonds = bool(groups.get("wirebond_surfaces")) or any(
+        v.get("is_wirebond") for v in groups.get("volumes", {}).values()
+    )
     has_shaped_dielectrics = any(
         v.get("is_shaped_dielectric") for v in groups.get("volumes", {}).values()
     )
-    if not has_conductors and not has_pec and not has_shaped_dielectrics:
+    if (
+        not has_conductors
+        and not has_pec
+        and not has_wirebonds
+        and not has_shaped_dielectrics
+    ):
         errors.append(
             "No conductor surfaces in mesh. "
             "Check that conductor layers have polygons and correct layer_type."

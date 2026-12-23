@@ -125,6 +125,31 @@ def test_without_metallic_boundaries_the_outer_wall_is_left_pmc(tmp_path) -> Non
     assert not set(OUTER) & set(pec)
 
 
+def test_wirebond_surfaces_are_pec_in_magnetostatic(tmp_path) -> None:
+    groups = _groups()
+    groups["wirebond_surfaces"] = {
+        "strap": {
+            "phys_group": 17,
+            "tags": [],
+            "conductor_model": "pec",
+        }
+    }
+    pec = _config(tmp_path, groups=groups)["Boundaries"]["PEC"]["Attributes"]
+    assert 17 in pec
+
+
+def test_solve_inside_wirebond_volume_is_refused_in_magnetostatic(tmp_path) -> None:
+    groups = _groups()
+    groups["volumes"]["wirebond_signal"] = {
+        "phys_group": 18,
+        "tags": [],
+        "is_wirebond": True,
+        "conductivity": 3.77e7,
+    }
+    with pytest.raises(ValueError, match="solve_inside"):
+        _config(tmp_path, groups=groups)
+
+
 def test_surface_currents_follow_the_source_order_and_direction(tmp_path) -> None:
     sources = _config(tmp_path)["Boundaries"]["SurfaceCurrent"]
     assert sources == [

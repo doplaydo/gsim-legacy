@@ -36,6 +36,12 @@ from .metadata import write_metadata
 from .net_groups import check_via_merging, net_labels, split_groups_by_net
 from .nets import Nets, extract_nets
 from .symmetry import clamp_xy_bounds
+from .wirebond import (
+    add_wirebond_occ,
+    resolve_wirebonds,
+    wirebond_domain_error,
+    wirebond_net_links,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,6 +61,7 @@ if TYPE_CHECKING:
     from gsim.palace.models.cross_section import _LayerPairSpec
     from gsim.palace.models.pec import PECBlockConfig
     from gsim.palace.models.symmetry import SymmetryPlaneConfig
+    from gsim.palace.models.wirebond import WirebondConfig
     from gsim.palace.ports.config import PalacePort
 
 logger = logging.getLogger(__name__)
@@ -1206,6 +1213,74 @@ def _setup_mesh_fields(
         )
         field_ids.append(field_id)
 
+    wirebond_entries: list[tuple[str, dict, list[int]]] = []
+    for name, info in groups.get("wirebond_surfaces", {}).items():
+        surface_curves: set[int] = set()
+        for stag in info.get("tags", []):
+            try:
+                surface_curves.update(gmsh_utils.get_boundary_lines(int(stag), kernel))
+            except Exception:
+                logger.debug("Could not get wirebond face lines for %s", name)
+        if surface_curves:
+            wirebond_entries.append((name, info, sorted(surface_curves)))
+    for name, info in groups.get("volumes", {}).items():
+        if not info.get("is_wirebond"):
+            continue
+        volume_curves: set[int] = set()
+        for vtag in info.get("tags", []):
+            try:
+                boundary = gmsh.model.getBoundary(
+                    [(3, int(vtag))], combined=False, oriented=False, recursive=False
+                )
+            except Exception:
+                continue
+            for bdim, btag in boundary:
+                if bdim != 2:
+                    continue
+                try:
+                    volume_curves.update(
+                        gmsh_utils.get_boundary_lines(int(btag), kernel)
+                    )
+                except Exception:
+                    logger.debug("Could not get wirebond face lines for %s", name)
+        if volume_curves:
+            wirebond_entries.append((name, info, sorted(volume_curves)))
+
+    for index, (_name, info, wirebond_curves) in enumerate(wirebond_entries):
+        feature = float(info.get("feature_size", 25.0))
+        requested = info.get("mesh_size")
+        if requested is not None:
+            size_min = float(requested)
+        else:
+            target = float(info.get("mesh_size_target", feature / 3.0))
+            size_min = min(refined_cellsize, target)
+        size_min = max(min(size_min, max_cellsize), 1e-4)
+        dist_min = 1.5 * feature
+        dist_max = max(2.0 * dist_min, min(20.0 * feature, max_cellsize))
+        distance_id = 1000 + 2 * index
+        threshold_id = distance_id + 1
+        field_id = gmsh_utils.setup_mesh_refinement(
+            wirebond_curves,
+            size_min,
+            max_cellsize,
+            sampling=400,
+            dist_min=dist_min,
+            dist_max=dist_max,
+            distance_id=distance_id,
+            threshold_id=threshold_id,
+        )
+        field_ids.append(field_id)
+        logger.info(
+            "Wirebond mesh field %s: %d curves, size %.3g..%.3g um "
+            "(dist %.3g..%.3g um)",
+            _name,
+            len(wirebond_curves),
+            size_min,
+            max_cellsize,
+            dist_min,
+            dist_max,
+        )
+
     # Add box refinement for dielectrics based on permittivity
     xmin, ymin, xmax, ymax = geometry.bbox
     field_counter = 10
@@ -1537,6 +1612,7 @@ def generate_mesh(
     write_config: bool = True,
     planar_conductors: bool = False,
     pec_blocks: list[PECBlockConfig] | None = None,
+    wirebonds: Sequence[WirebondConfig] | None = None,
     absorbing_boundary: bool = True,
     periodic_axis: str | None = None,
     symmetry_plane: SymmetryPlaneConfig | None = None,
@@ -1602,6 +1678,7 @@ def generate_mesh(
             config has no impedance boundaries and no superconducting layers;
             ``sim.write_config()`` adds them.
         pec_blocks: PEC configuration
+        wirebonds: 3D wirebond configurations; not supported in boundary mode
         planar_conductors: If True, treat conductors as 2D PEC surfaces.
             Refused for magnetostatic: a current-source sheet must end on
             conductor volumes.
@@ -1717,6 +1794,17 @@ def generate_mesh(
     if mesh_grading is not None and simulation_type != "boundarymode":
         raise ValueError("mesh_grading applies to native-2D cross-section meshes only.")
 
+    wirebond_configs = list(wirebonds or [])
+    if wirebond_configs and simulation_type == "boundarymode":
+        raise ValueError("Wirebonds are not supported in boundary-mode meshes.")
+    resolved_wirebonds = resolve_wirebonds(
+        wirebond_configs,
+        stack,
+        simulation_type=simulation_type,
+        driven_config=driven_config,
+        eigenmode_config=eigenmode_config,
+    )
+
     # Terminals by net: find the nets and make sure that via merging keeps them
     # apart, before any meshing work is done.
     nets = None
@@ -1730,6 +1818,7 @@ def generate_mesh(
             geometry,
             stack,
             [p for p in component.ports if p.port_type == "electrical"],
+            wirebond_links=wirebond_net_links(resolved_wirebonds),
         )
         logger.info("  Nets: %s", len(nets))
         check_via_merging(
@@ -2074,6 +2163,21 @@ def generate_mesh(
         for layer_name, vol_tags in patterned_dielectric_tags.items():
             all_dielectric_tags.setdefault(layer_name, []).extend(vol_tags)
 
+        logger.info("Adding wirebonds...")
+        wirebond_volumes: dict[str, list[int]] = {}
+        for wirebond in resolved_wirebonds:
+            domain_error = wirebond_domain_error(wirebond, domain_bounds)
+            if domain_error is not None:
+                raise ValueError(domain_error)
+            wirebond_volumes[wirebond.name] = add_wirebond_occ(kernel, wirebond)
+            logger.info(
+                "  Wirebond %s: %s, %s, fillet %.3g um",
+                wirebond.name,
+                wirebond.conductor_model,
+                wirebond.config.cross_section,
+                wirebond.fillet_radius,
+            )
+
         # Build entities and run boolean pipeline
         logger.info("Running boolean pipeline...")
         entities = build_entities(
@@ -2085,6 +2189,22 @@ def generate_mesh(
             pec_block_tags=pec_block_tags or None,
             stack=stack,
         )
+        for wirebond in resolved_wirebonds:
+            group_name = f"wirebond_{wirebond.name}"
+            volumes = wirebond_volumes[wirebond.name]
+            if wirebond.is_hollow:
+                entities.append(
+                    gmsh_utils.Entity(
+                        group_name,
+                        3,
+                        -1,
+                        volumes,
+                        volume_group=False,
+                        boundary_surface_name=group_name,
+                    )
+                )
+            else:
+                entities.append(gmsh_utils.Entity(group_name, 3, -1, volumes))
         pg_map = gmsh_utils.run_boolean_pipeline(entities)
 
         # Before set_periodic_mesh, so plane faces are never periodic candidates.
@@ -2113,6 +2233,79 @@ def generate_mesh(
             stack,
             pec_block_tags=pec_block_tags or None,
         )
+
+        for wirebond in resolved_wirebonds:
+            group_name = f"wirebond_{wirebond.name}"
+            metadata = wirebond.group_metadata()
+            if wirebond.is_hollow:
+                surfaces = groups.setdefault("wirebond_surfaces", {})
+                entry = surfaces.pop(group_name, None)
+                if entry is None:
+                    raise RuntimeError(
+                        f"Wirebond {wirebond.name!r} produced no exposed conductor "
+                        "faces; check that it is not buried inside another solid."
+                    )
+                entry.update(metadata)
+                surfaces[wirebond.name] = entry
+            else:
+                entity = next(
+                    (item for item in entities if item.name == group_name), None
+                )
+                pg = pg_map.get(group_name)
+                if entity is None or pg is None:
+                    raise RuntimeError(
+                        f"Wirebond {wirebond.name!r} volume was lost in the boolean "
+                        "pipeline."
+                    )
+                volume_tags = [tag for dim, tag in entity.dimtags if dim == 3]
+                groups["volumes"][group_name] = {
+                    "phys_group": pg,
+                    "tags": volume_tags,
+                    "is_wirebond": True,
+                    **metadata,
+                }
+
+        if nets is not None and resolved_wirebonds:
+            net_positions = {id(net): k for k, net in enumerate(nets.nets)}
+            for wirebond in resolved_wirebonds:
+                entry = (
+                    groups.get("wirebond_surfaces", {}).get(wirebond.name)
+                    if wirebond.is_hollow
+                    else groups.get("volumes", {}).get(f"wirebond_{wirebond.name}")
+                )
+                if entry is None:
+                    continue
+                net_obj = None
+                if wirebond.config.net:
+                    try:
+                        found = nets.find(wirebond.config.net)
+                    except KeyError as error:
+                        raise ValueError(
+                            f"Wirebond {wirebond.name!r}: no net or port named "
+                            f"{wirebond.config.net!r}; use a name from sim.nets()."
+                        ) from error
+                    net_obj = found[0] if found else None
+                else:
+                    for (x, y), layer in (
+                        ((wirebond.start[0], wirebond.start[1]), wirebond.start_layer),
+                        ((wirebond.end[0], wirebond.end[1]), wirebond.end_layer),
+                    ):
+                        if layer is None:
+                            continue
+                        try:
+                            net_obj = nets.net_at(float(x), float(y), layer)
+                        except KeyError:
+                            net_obj = None
+                        if net_obj is not None:
+                            break
+                if net_obj is not None:
+                    entry["net_position"] = net_positions[id(net_obj)]
+                else:
+                    logger.warning(
+                        "Wirebond %r: endpoints lie on no conductor net; its "
+                        "surface will be grounded in net-mode extraction.",
+                        wirebond.name,
+                    )
 
         # After assign_physical_groups, refinement_lines may reference
         # curves that were merged during boolean. Refresh them from the

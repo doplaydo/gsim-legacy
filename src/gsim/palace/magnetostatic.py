@@ -173,13 +173,22 @@ class MagnetostaticSim(_PalaceSimBase):
         from gsim.palace.current_sources import resolve_current_sources
         from gsim.palace.mesh.geometry import extract_geometry
         from gsim.palace.mesh.nets import extract_nets
+        from gsim.palace.mesh.wirebond import resolve_wirebonds, wirebond_net_links
 
         component = self.component
         if component is None:
             raise ValueError("No component set. Call set_geometry(component) first.")
         if geometry is None:
             geometry = extract_geometry(component, stack)
-        nets = extract_nets(geometry, stack, list(component.ports))
+        resolved_wirebonds = resolve_wirebonds(
+            self._wirebonds or [], stack, simulation_type="magnetostatic"
+        )
+        nets = extract_nets(
+            geometry,
+            stack,
+            list(component.ports),
+            wirebond_links=wirebond_net_links(resolved_wirebonds),
+        )
         resolved = resolve_current_sources(self.current_sources, component, stack, nets)
         named = {
             net.members: net.name for net in self._electrical_nets(geometry, stack)
