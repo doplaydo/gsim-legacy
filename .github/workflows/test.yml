@@ -67,7 +67,7 @@ jobs:
       uses: codecov/codecov-action@v6
       with:
         use_oidc: true
-        fail_ci_if_error: true
+        fail_ci_if_error: false
   release_version:
     name: Publish a version bump
     needs: [test, test_coverage]

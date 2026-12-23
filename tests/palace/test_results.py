@@ -236,6 +236,25 @@ class TestGetPortMap:
         pm = get_port_map(sim_dir_no_names)
         assert pm == {1: "p1", 2: "p2"}
 
+    def test_to_sax_interpolates_the_sweep(self, sim_dir: Path) -> None:
+        pytest.importorskip("jax")
+        sp = load_sparams(sim_dir)
+        model = sp.to_sax()
+        network = sp.to_skrf()
+        # at a sweep point the model has the network's values, port order included
+        at_point = model(frequency=1.0e9)
+        for i, out_port in enumerate(sp.port_names):
+            for j, in_port in enumerate(sp.port_names):
+                assert complex(at_point[out_port, in_port]) == pytest.approx(
+                    complex(network.s[0, i, j]), abs=1e-6
+                )
+        # halfway between two points it is their mean, not a mean of dB and degrees
+        half = complex(model(frequency=1.5e9)["o2", "o1"])
+        assert half == pytest.approx(complex(network.s[:, 1, 0].mean()), abs=1e-6)
+        # outside the sweep it keeps the value of the end
+        beyond = complex(model(frequency=9.0e9)["o2", "o1"])
+        assert beyond == pytest.approx(complex(network.s[-1, 1, 0]), abs=1e-6)
+
 
 class TestSParamsSaveLoad:
     """Tests for SParams save_npz/from_file round-trip."""

@@ -379,6 +379,7 @@ largest volumetric group and then the ports.
 sim.plot_3d()                                   # solid interactive geometry
 sim.plot_3d(show_mesh=True)                     # add Gmsh surface edges
 sim.plot_3d(zoom_to_cursor=False)               # zoom toward the view center
+sim.plot_3d(color_palette=("#ff9d9d", "#0ff"), group_opacity=0.7)
 sim.plot_2d_interactive(axis="z", position_um=0.11)  # movable cross-section
 viewer = sim.plot_2d_interactive(show_mesh=True)     # add transfer-mesh edges
 viewer.save("mesh.html")
@@ -417,10 +418,20 @@ Zooming moves toward the pointer by default; set `zoom_to_cursor=False` to zoom
 toward the view center instead. The same choice is available in the viewer's
 **Zoom toward** controls.
 
+FDTD retains its original two-color palette and opacity behavior by default.
+Pass an ordered `color_palette` and a uniform `group_opacity` from 0 to 1 to
+customize physical-group rendering. A PDK color or opacity for a layer still
+takes precedence over these two arguments. Every physical group is drawn,
+including mesh helper and material-interface groups, and `show_groups` and
+`hide_groups` match group names exactly. The Palace viewer filters internal
+groups and matches by substring instead.
+
 The viewer also summarizes the physical domain, estimated Yee-grid dimensions
 and total cell count (including PML). Grid counts use the same Python calculation
-as `metadata.json`, preserving its rounding and per-axis alignment. These values are estimates; the solver
-backend is authoritative when it constructs the final grid.
+as `metadata.json`, preserving its rounding and per-axis alignment. These values
+are estimates; the solver backend is authoritative when it constructs the final
+grid. Customize the footer heading and count label (default "Yee cells") with
+`footer_title` and `cell_count_label`.
 
 ### 2D plotting migration (0.10.0)
 
@@ -891,9 +902,25 @@ coarse to unwrap phase, this check can stay silent even when the sign is wrong, 
 Phases are referenced where the solver's port monitors sit, and gsim does not de-embed them. The `z0` argument of
 `write_touchstone` only fills the file header, because the S-parameters are normalized per mode.
 
+## Dry runs and the source mode
+
+`sim.run(dry_run=True)` asks the solver for the grid and the mode it injects, without time stepping. The result has
+`dry_run=True`, no S-parameters or monitors, and a
+[`SourceModeResult`][gsim.fdtd.SourceModeResult] in `result.source_mode` for an eigenmode source.
+
+```python
+preview = sim.run(dry_run=True)
+preview.source_mode.plot()
+```
+
+A dry run writes `run.dry_run = true` into `config.json`, so it has its own cache key. `check_cache=True` can only
+reuse another dry run, and a full run never reuses a dry run. If the cloud solver does not support dry runs yet,
+`run` raises a `RuntimeError` instead of returning a result that did time stepping.
+
 ## API reference
 
 - [`Simulation`][gsim.fdtd.Simulation]
+- [`SourceModeResult`][gsim.fdtd.SourceModeResult]
 - [`PortSource`][gsim.fdtd.PortSource]
 - [`DipoleSource`][gsim.fdtd.DipoleSource]
 - [`LineCurrentSource`][gsim.fdtd.LineCurrentSource]

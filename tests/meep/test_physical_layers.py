@@ -76,6 +76,8 @@ def test_real_shallow_etch_stays_separate_from_direct_slab():
     assert physical.stack.layers["shallow_etch"].gds_layer != (
         physical.stack.layers["slab150"].gds_layer
     )
+    # Each layer is drawn on its own GDS layer now, so no expression is left
+    assert all(layer.derived_source is None for layer in physical.stack.layers.values())
 
 
 def test_build_config_and_xz_geometry_omit_false_shallow_etch(tmp_path):

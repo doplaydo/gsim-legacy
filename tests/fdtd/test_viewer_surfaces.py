@@ -49,8 +49,9 @@ def _run_viewer_code(html: str, check_script: str) -> dict:
     )
     script = "\n".join(
         [
-            "const NM_TO_UM = 1e-3;",
             *embedded_data,
+            # The shared viewer reads its mesh unit from the options.
+            "const meshUnitUm = options.meshUnitUm;",
             *functions,
             check_script,
         ]
