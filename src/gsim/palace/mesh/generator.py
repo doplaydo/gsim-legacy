@@ -37,6 +37,7 @@ from .nets import Nets, extract_nets
 from .symmetry import clamp_xy_bounds
 from .wirebond import (
     add_wirebond_occ,
+    check_sheet_landings,
     resolve_wirebonds,
     wirebond_domain_error,
     wirebond_net_links,
@@ -1722,14 +1723,23 @@ def generate_mesh(
         raise ValueError("mesh_grading applies to native-2D cross-section meshes only.")
 
     wirebond_configs = list(wirebonds or [])
-    if wirebond_configs and simulation_type == "boundarymode":
-        raise ValueError("Wirebonds are not supported in boundary-mode meshes.")
+    if wirebond_configs and native_2d:
+        raise ValueError(
+            "Wirebonds are not supported in 2D cross-section meshes "
+            "(boundary-mode or electrostatic)."
+        )
     resolved_wirebonds = resolve_wirebonds(
         wirebond_configs,
         stack,
         simulation_type=simulation_type,
         driven_config=driven_config,
         eigenmode_config=eigenmode_config,
+    )
+    check_sheet_landings(
+        resolved_wirebonds,
+        stack,
+        geometry.polygons,
+        planar_conductors=planar_conductors,
     )
 
     # Terminals by net: find the nets and make sure that via merging keeps them
