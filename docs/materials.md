@@ -91,11 +91,12 @@ snapshot = resolve_material_snapshot("Si", wavelength_um=1.55)
 print(snapshot.refractive_index)
 ```
 
-Lookup is case-sensitive. A project card with the same name replaces that fallback.
+Lookup is case-sensitive. A name that matches a card only by case or whitespace
+still resolves, with a `DeprecationWarning`; use the exact name. A project card with the same name replaces that fallback.
 PDKs can declare `material_aliases` (or module-level `MATERIAL_ALIASES`) mapping
 compatibility names to canonical card keys. These aliases also apply to layer
-materials and FDTD index overrides. No general case folding is performed;
-distinct project material names remain distinct. The built-in `air` alias
+materials and FDTD index overrides. Apart from that deprecated match, no case
+folding is performed; distinct project material names remain distinct. The built-in `air` alias
 resolves to `Air` unless an exact project card overrides it.
 At gsim's material boundary, alias targets can come from project cards, built-in
 fallbacks, or explicit FDTD overrides. Missing targets are reported when used.
@@ -113,6 +114,20 @@ Explicit 1D Air slabs are retained even with an Air background, so declaration
 order can carve an unranked cutout from an overlapping solid.
 Slab mode treats each entry as a uniform band; component cross-section mode
 applies the layout masks.
+
+### Migrating legacy solver overrides
+
+Use the exact spelling from your layer stack when setting a material override in
+Palace, Meep, Femwell, or thermal. Explicit aliases remain available. Starting
+with the first feature release after 0.11.0, lookup that matches a single name by case
+or surrounding whitespace emits a deprecation warning. Update saved overrides
+and stack files to use matching keys or declare an alias before the legacy
+lookup is removed in a future feature release.
+
+Thermal override assignment now stores the supplied key. If you previously
+updated a thermal override by changing the capitalization, use the stored key
+when updating it. For example, assign to `sim.materials["TiN"]` again to update
+that override. `TiN` and `tin` can each have an override with their own values.
 
 ## Analytic PDK cards
 

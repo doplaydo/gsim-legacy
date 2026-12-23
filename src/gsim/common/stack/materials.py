@@ -38,8 +38,9 @@ from __future__ import annotations
 import contextlib
 import math
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -53,6 +54,9 @@ from gsim.common.materials.si_li_293k import li_coefficients
 # Dispersion model types that are defined in the wavelength/optical domain.
 # When one of them is selected the base (RF) conductivity is dropped.
 _OPTICAL_MODEL_TYPES = ("sellmeier", "cauchy", "lorentzian")
+
+# Folder of the gsim package: a warning about a caller's input skips its frames.
+_GSIM_ROOT = str(Path(__file__).resolve().parents[2])
 
 # Prefix of ``ResolvedMaterial.validity_note`` when no model covers the request
 # (lets ``resolve_material_at_wavelength`` avoid warning a second time).
@@ -1196,6 +1200,15 @@ MATERIALS_DB: dict[str, MaterialProperties] = {
 }
 
 MATERIAL_ALIASES: dict[str, str] = {
+    "Air": "air",
+    "Al": "aluminum",
+    "Aluminum": "aluminum",
+    "Cu": "copper",
+    "W": "tungsten",
+    "Au": "gold",
+    "Si": "silicon",
+    "Ge": "germanium",
+    "SiN": "Si3N4",
     "al": "aluminum",
     "cu": "copper",
     "w": "tungsten",
@@ -1235,74 +1248,110 @@ MATERIAL_ALIASES: dict[str, str] = {
 }
 
 
-def _normalize_material_keys[T](
-    d: dict[str, T],
-    *,
-    used_names: set[str] | None = None,
-    label: str = "overrides",
-) -> dict[str, T]:
-    """Normalize material dict keys to case-insensitive, warning on duplicates.
+def _warn_material_spelling(name: str, registered: str) -> None:
+    """Deprecate a match that required normalizing its spelling."""
+    warnings.warn(
+        f"Matching material {name!r} to {registered!r} by case or whitespace is "
+        f"deprecated. Use the exact name {registered!r} or a declared alias.",
+        DeprecationWarning,
+        # The warning belongs to the caller of gsim, whatever the depth.
+        skip_file_prefixes=(_GSIM_ROOT,),
+    )
 
-    Strips whitespace and lowercases each key.  When multiple keys collapse
-    to the same normalized form a duplicate warning is emitted and the last
-    value wins.  When *used_names* is provided, keys that match no entry in
-    the set produce an unmatched-key warning.
 
-    Args:
-        d: Dict whose keys are material names (potentially mixed case).
-        used_names: Set of material names known to be in use.  If provided,
-            unmatched keys after normalization trigger a warning.
-        label: Human-readable label for the warning messages (e.g. "overrides",
-            "overlay").
+def _material_key(
+    name: str, names: Collection[str], *, reserved: Collection[str] = ()
+) -> str | None:
+    """Match an exact name, a declared alias, or an unambiguous legacy spelling."""
+    if name in names:
+        return name
+    canonical = MATERIAL_ALIASES.get(name, name)
+    if canonical in names:
+        return canonical if canonical not in reserved else None
+    declared = [key for key in names if MATERIAL_ALIASES.get(key, key) == canonical]
+    if declared:
+        return (
+            declared[0] if len(declared) == 1 and declared[0] not in reserved else None
+        )
+    folded = name.lower().strip()
+    matches = [key for key in names if key.lower().strip() == folded]
+    if len(matches) != 1 or matches[0] in reserved:
+        return None
+    (key,) = matches
+    _warn_material_spelling(name, key)
+    return key
 
-    Returns:
-        New dict with normalized keys.
+
+def _other_materials(
+    name: str, declared: Collection[str], cards: Collection[str]
+) -> set[str]:
+    """Names that an override for *name* must not be read from.
+
+    Every name that a layer or a region declares is a material of its own, and
+    so is every card of the stack, except the card that *name* is an alias of:
+    an override given under the key of that card is an override of *name*.
     """
-    normalized: dict[str, T] = {}
-    collisions: list[str] = []
+    target = MATERIAL_ALIASES.get(name, name)
+    return set(declared) | {
+        card for card in cards if MATERIAL_ALIASES.get(card, card) != target
+    }
 
-    for key, val in d.items():
-        key_lower = key.lower().strip()
-        if key_lower in normalized:
-            collisions.append(f"'{key}'")
-        normalized[key_lower] = val
+
+def _resolve_material_overrides[T](
+    overrides: Mapping[str, T],
+    used_names: set[str],
+    *,
+    declared_names: Collection[str] = (),
+) -> dict[str, T]:
+    """Bind overrides to the actual names in a stack or mesh."""
+    resolved: dict[str, T] = {}
+    seen: set[str] = set()
+    unmatched: list[str] = []
+    collisions: list[str] = []
+    names = used_names.union(declared_names)
+
+    for name, value in overrides.items():
+        key = _material_key(name, names)
+        if key is None or key not in used_names:
+            unmatched.append(name)
+            continue
+        if key in seen:
+            collisions.append(name)
+        seen.add(key)
+        if name == key or key not in overrides:
+            resolved[key] = value
 
     if collisions:
         warnings.warn(
-            f"Duplicate material entries in {label} after case normalization: "
-            f"{', '.join(collisions)}. Only the last value for each name kept.",
+            f"Duplicate material entries in overrides: {collisions}. Exact keys "
+            "take precedence, otherwise the last legacy match is used.",
             stacklevel=3,
         )
 
-    if used_names is not None:
-        used_lower = {n.lower().strip() for n in used_names}
-        unmatched = sorted(k for k in normalized if k not in used_lower)
-        if unmatched:
-            warnings.warn(
-                f"Material {label} key(s) {unmatched} do not match any "
-                f"material in the geometry ({sorted(used_names)}). "
-                f"Check spelling/case.",
-                stacklevel=3,
-            )
+    if unmatched:
+        warnings.warn(
+            f"Material overrides {sorted(unmatched)} do not match any "
+            f"material in the geometry ({sorted(used_names)}). "
+            "Check spelling/case.",
+            stacklevel=3,
+        )
 
-    return normalized
+    return resolved
 
 
 def get_material_properties(material_name: str) -> MaterialProperties | None:
-    """Look up material properties by name."""
-    name_lower = material_name.lower().strip()
-
-    if name_lower in MATERIALS_DB:
-        return MATERIALS_DB[name_lower]
-
-    if name_lower in MATERIAL_ALIASES:
-        return MATERIALS_DB[MATERIAL_ALIASES[name_lower]]
-
-    for db_name, props in MATERIALS_DB.items():
-        if db_name.lower() == name_lower:
-            return props
-
-    return None
+    """Look up a material by its exact name or a declared database alias."""
+    if material_name in MATERIALS_DB:
+        return MATERIALS_DB[material_name]
+    if material_name in MATERIAL_ALIASES:
+        return MATERIALS_DB[MATERIAL_ALIASES[material_name]]
+    folded = material_name.lower().strip()
+    if folded in MATERIAL_ALIASES:
+        key = MATERIAL_ALIASES[folded]
+        _warn_material_spelling(material_name, key)
+        return MATERIALS_DB[key]
+    key = _material_key(material_name, MATERIALS_DB)
+    return MATERIALS_DB[key] if key is not None else None
 
 
 def _resolve_with_overlay(
@@ -1312,7 +1361,8 @@ def _resolve_with_overlay(
     """Look up material properties with optional PDK overlay.
 
     Priority: overlay entry > built-in database.
-    Matching is case-insensitive.
+    Within the overlay, the exact spelling and declared database aliases
+    take precedence over a legacy spelling.
 
     Args:
         material_name: Material name from PDK
@@ -1321,19 +1371,10 @@ def _resolve_with_overlay(
     Returns:
         MaterialProperties if found, else None
     """
-    name_lower = material_name.lower().strip()
-
     if overlay:
-        for key, val in overlay.items():
-            if key.lower().strip() == name_lower:
-                return val
-
-        from gsim.common.stack.overlays import merge_overlay
-
-        merged = merge_overlay(overlay)
-        for key, val in merged.items():
-            if key.lower() == name_lower:
-                return val
+        key = _material_key(material_name, overlay)
+        if key is not None:
+            return overlay[key]
 
     return get_material_properties(material_name)
 
@@ -1361,12 +1402,9 @@ def resolve_material_at_wavelength(
     Returns:
         ResolvedMaterial with evaluated properties, or None if not found
     """
-    overrides = overrides or {}
-    name_lower = material_name.lower().strip()
-
-    for key, val in overrides.items():
-        if key.lower().strip() == name_lower:
-            return val.evaluate_at_wavelength(wavelength_um)
+    override = _get_material_entry(overrides, material_name)
+    if override is not None:
+        return override.evaluate_at_wavelength(wavelength_um)
 
     props = _resolve_with_overlay(material_name, overlay)
     if props is not None:
@@ -1415,6 +1453,13 @@ def region_material_map(stack: LayerStack, regions: list[str]) -> dict[str, str]
         layer = stack.layers.get(region)
         mapping[region] = layer.material if layer is not None else region
     return mapping
+
+
+def _stack_material_names(stack: LayerStack) -> set[str]:
+    """Names used by stack layers and bulk dielectric regions."""
+    return {layer.material for layer in stack.layers.values()} | {
+        region["material"] for region in stack.dielectrics if "material" in region
+    }
 
 
 def resolve_stack_material(
@@ -1482,16 +1527,14 @@ class ThermalProperties:
 _THERMAL_PROPERTY_NAMES = (*THERMAL_FIELDS, "electrical_conductivity")
 
 
-def _get_ci[T](mapping: Mapping[str, T] | None, name: str) -> T | None:
-    """Look *name* up in *mapping*, exact key first, then case-insensitively."""
-    if not mapping:
-        return None
-    if name in mapping:
-        return mapping[name]
-    name_lower = name.lower().strip()
-    for key, val in mapping.items():
-        if str(key).lower().strip() == name_lower:
-            return val
+def _get_material_entry[T](
+    mapping: Mapping[str, T] | None, name: str, *, reserved: Collection[str] = ()
+) -> T | None:
+    """Read an entry while protecting other known material names."""
+    if mapping:
+        key = _material_key(name, mapping, reserved=reserved)
+        if key is not None:
+            return mapping[key]
     return None
 
 
@@ -1534,8 +1577,8 @@ def thermal_properties(
         material: Material name, or a :class:`MaterialProperties` record
             used as it stands.
         stack: Layer stack whose ``materials`` entry for the name applies.
-        overrides: Per-run overrides by material name (case-insensitive),
-            as records or plain property mappings.
+        overrides: Per-run overrides keyed by material name, as records or
+            plain property mappings. Use the stack's exact spelling.
         required: Field names of :class:`ThermalProperties` that must
             resolve to a value.
 
@@ -1567,13 +1610,21 @@ def thermal_properties(
         db_entry = get_material_properties(material)
         if db_entry is not None:
             sources.append(db_entry)
-        stack_entry = _get_ci(stack.materials if stack else None, material)
+        stack_entries = stack.materials if stack else {}
+        declared_names = _stack_material_names(stack) if stack else set()
+        stack_entry = _get_material_entry(
+            stack_entries, material, reserved=declared_names
+        )
         if isinstance(stack_entry, MaterialProperties):
             sources.append(stack_entry)
         elif stack_entry is not None:
             with contextlib.suppress(ValidationError):
                 sources.append(MaterialProperties.model_validate(stack_entry))
-        override = _get_ci(overrides, material)
+        override = _get_material_entry(
+            overrides,
+            material,
+            reserved=_other_materials(material, declared_names, stack_entries),
+        )
         if override is not None:
             sources.append(
                 override
@@ -1635,12 +1686,9 @@ def should_enable_dispersion(
     Returns:
         True if dispersion should be enabled
     """
-    overrides = overrides or {}
-    name_lower = material_name.lower().strip()
-
-    for key, val in overrides.items():
-        if key.lower().strip() == name_lower:
-            return val.index_variation(wavelength_um, bandwidth_um) > threshold
+    override = _get_material_entry(overrides, material_name)
+    if override is not None:
+        return override.index_variation(wavelength_um, bandwidth_um) > threshold
 
     props = _resolve_with_overlay(material_name, overlay)
     if props is not None:

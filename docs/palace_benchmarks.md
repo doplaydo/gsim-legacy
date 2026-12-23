@@ -55,7 +55,7 @@ negative reactance", the expected finite-conductivity correction, and asserts 8 
 **Coax with a perfect core, order 2.** The current comes from Ampere's law around the hole in the mesh. The test comment
 says the same three meshes come out 29 %, 17 % and 8 % high at order 1 and within 0.4 % at order 2
 (`tests/femwell/test_z0_extraction.py:141-145`); the test itself runs one mesh and asserts 1 %. femwell's default element
-order is 2 in this checkout (`src/gsim/femwell/adapter.py:378`).
+order is 2 in this checkout (`src/gsim/femwell/adapter.py:362`).
 
 **Palace against femwell.** Both solvers get the same mesh and the same materials, so this checks the agreement of the
 two solvers and not of either with a drawn device (`tests/femwell/test_cross_validation.py:18-21`). The test runs only
