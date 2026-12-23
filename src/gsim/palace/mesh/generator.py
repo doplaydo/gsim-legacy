@@ -19,7 +19,7 @@ from .config_generator import (
     write_config,
 )
 from .geometry import (
-    PLANAR_CONDUCTOR_THICKNESS_UM,
+    MIN_VOLUME_THICKNESS_UM,
     GeometryData,
     add_dielectrics,
     add_metals,
@@ -38,6 +38,7 @@ from .nets import Nets, extract_nets
 from .symmetry import clamp_xy_bounds
 from .wirebond import (
     add_wirebond_occ,
+    check_sheet_landings,
     resolve_wirebonds,
     wirebond_domain_error,
     wirebond_net_links,
@@ -193,7 +194,7 @@ def _is_planar_metal(stack: LayerStack, layer_name: str, z0: float, z1: float) -
     return (
         layer is not None
         and layer.layer_type in {"conductor", "via"}
-        and z1 - z0 < PLANAR_CONDUCTOR_THICKNESS_UM
+        and z1 - z0 < MIN_VOLUME_THICKNESS_UM
     )
 
 
@@ -209,7 +210,7 @@ def _extract_native_2d_rectangles(
 
     A sheet comes back with ``v0 == v1``, its bottom face. In an electrostatic
     section every conductor is a sheet. In a mode section it is a metal thinner
-    than ``PLANAR_CONDUCTOR_THICKNESS_UM``, which also has ``planar`` set.
+    than ``MIN_VOLUME_THICKNESS_UM``, which also has ``planar`` set.
     """
     from gsim.common import cross_section as section_utils
 
@@ -1795,14 +1796,23 @@ def generate_mesh(
         raise ValueError("mesh_grading applies to native-2D cross-section meshes only.")
 
     wirebond_configs = list(wirebonds or [])
-    if wirebond_configs and simulation_type == "boundarymode":
-        raise ValueError("Wirebonds are not supported in boundary-mode meshes.")
+    if wirebond_configs and native_2d:
+        raise ValueError(
+            "Wirebonds are not supported in 2D cross-section meshes "
+            "(boundary-mode or electrostatic)."
+        )
     resolved_wirebonds = resolve_wirebonds(
         wirebond_configs,
         stack,
         simulation_type=simulation_type,
         driven_config=driven_config,
         eigenmode_config=eigenmode_config,
+    )
+    check_sheet_landings(
+        resolved_wirebonds,
+        stack,
+        geometry.polygons,
+        planar_conductors=planar_conductors,
     )
 
     # Terminals by net: find the nets and make sure that via merging keeps them

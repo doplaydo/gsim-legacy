@@ -17,7 +17,7 @@ import numpy as np
 from gsim.common.stack.materials import _get_material_entry, _stack_material_names
 from gsim.palace._superconductor import superconductor_boundaries
 from gsim.palace.mesh.floquet import periodic_boundary_config
-from gsim.palace.mesh.geometry import PLANAR_CONDUCTOR_THICKNESS_UM
+from gsim.palace.mesh.geometry import MIN_VOLUME_THICKNESS_UM
 from gsim.palace.mesh.gmsh_utils import gmsh_options, mesh_hash
 from gsim.palace.mesh.metadata import (
     tetrahedral_topology,
@@ -183,7 +183,7 @@ def _resolve_sheet_impedances(
             )
         thick_2d = (
             simulation_type == "boundarymode"
-            and layer.zmax - layer.zmin >= PLANAR_CONDUCTOR_THICKNESS_UM
+            and layer.zmax - layer.zmin >= MIN_VOLUME_THICKNESS_UM
         )
         volumes = [
             key
@@ -194,7 +194,7 @@ def _resolve_sheet_impedances(
             raise ValueError(
                 f"Sheet impedance layer '{name}' is meshed as a volume, so its "
                 "outer faces would each carry the impedance. Make the layer "
-                f"thinner than {PLANAR_CONDUCTOR_THICKNESS_UM} um or set "
+                f"thinner than {MIN_VOLUME_THICKNESS_UM} um or set "
                 "planar_conductors=True."
             )
         pgs: list[int] = []
