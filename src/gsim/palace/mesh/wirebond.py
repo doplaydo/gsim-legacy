@@ -9,15 +9,18 @@ and low-profile loop definitions in the vertical plane through the anchors.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
+from shapely import MultiPoint, Point, Polygon, get_parts, make_valid
+from shapely.ops import unary_union
 
 from gsim.common.stack.materials import get_material_properties
-from gsim.palace.mesh.geometry import get_layer_infos
+from gsim.palace.mesh.geometry import MIN_VOLUME_THICKNESS_UM, get_layer_infos
 from gsim.palace.models.wirebond import WirebondAnchor, WirebondConfig
 
 if TYPE_CHECKING:
@@ -37,6 +40,8 @@ _SKIN_THRESHOLD = 8.0
 _MIN_FILLET_TURN_DEG = 10.0
 # A wire end this close to a conductor sheet (um) lands on it.
 _LANDING_TOL = 1e-6
+# A smaller overlap of a wire and a sheet (um^2) is a graze, not a landing.
+_MIN_LANDING_AREA = 1e-6
 
 
 @dataclass
@@ -614,14 +619,19 @@ def resolve_wirebond(
             f"{feasible:g} um. Increase height or use a longer stub."
         )
 
-    conductivity = lookup_conductivity(config.material, stack)
     requested_model = config.conductor_model
+    if requested_model == "auto" and simulation_type == "magnetostatic":
+        requested_model = "pec"
+    # A perfect conductor does not use the conductivity, whatever its form.
+    conductivity = (
+        None
+        if requested_model == "pec"
+        else lookup_conductivity(config.material, stack)
+    )
     model: Literal["pec", "surface_impedance", "solve_inside"]
     if requested_model == "auto":
         if simulation_type == "electrostatic":
             model = "surface_impedance" if conductivity is not None else "pec"
-        elif simulation_type == "magnetostatic":
-            model = "pec"
         else:
             frequency_hz: float | None = None
             if simulation_type == "driven" and driven_config is not None:
@@ -714,38 +724,124 @@ def resolve_wirebonds(
     return resolved
 
 
-def check_planar_landings(
-    resolved: Sequence[ResolvedWirebond], stack: LayerStack
-) -> None:
-    """Reject a wire that does not reach the sheet of a planar conductor.
+def _convex_slice(points: np.ndarray, z: float) -> np.ndarray:
+    """Points whose hull is the section at ``z`` of the hull of ``points``."""
+    offset = points[:, 2] - z
+    offset[np.abs(offset) <= _LANDING_TOL] = 0.0
+    flat = points[offset == 0][:, :2]
+    lower = points[offset < 0][:, None, :]
+    upper = points[offset > 0][None, :, :]
+    t = (z - lower[..., 2:]) / (upper[..., 2:] - lower[..., 2:])
+    crossing = lower[..., :2] + t * (upper[..., :2] - lower[..., :2])
+    return np.vstack([flat, crossing.reshape(-1, 2)])
 
-    With ``planar_conductors=True`` a conductor is a sheet at the bottom of its
-    layer, and a wire lands on the top of the layer unless its anchor has a
-    ``z``. The gap between the two would leave the wire open.
+
+def _sheet_landing_error(
+    wirebond: ResolvedWirebond, end: Literal["start", "end"], pads: list, z: float
+) -> str | None:
+    """Say how one end of a wire misses a conductor sheet, ``None`` if it lands.
+
+    The swept solid is a chain of hulls of neighbouring cross-sections. Its cut at
+    the height of the sheet, in the half of the span of this end, has to overlap
+    the pad under the anchor.
+
+    Args:
+        wirebond: The wire.
+        end: The end to check.
+        pads: The polygons of the sheet, disjoint.
+        z: The height of the sheet in um.
+    """
+    vertices, _ = wirebond_surface_mesh(wirebond)
+    rings = vertices.reshape(-1, len(_preview_section(wirebond, 24)), 3)
+    u_hat, v_hat = _loop_basis(wirebond.start, wirebond.end)
+    anchor = wirebond.start if end == "start" else wirebond.end
+    pad = min(pads, key=lambda part: part.distance(Point(anchor[:2])))
+
+    reach = 4.0 * float(np.ptp(vertices[:, :2], axis=0).max())
+    outward = (-reach if end == "start" else reach) * u_hat[:2]
+    middle = 0.5 * (wirebond.start + wirebond.end)[:2]
+    left, right = middle - reach * v_hat[:2], middle + reach * v_hat[:2]
+    half = Polygon([left, right, right + outward, left + outward])
+    cuts = (_convex_slice(np.vstack(pair), z) for pair in itertools.pairwise(rings))
+    contact = unary_union(
+        [MultiPoint(cut).convex_hull for cut in cuts if len(cut)]
+    ).intersection(half)
+    if contact.intersection(pad).area > _MIN_LANDING_AREA:
+        return None
+    if contact.area > _MIN_LANDING_AREA:
+        return "crosses it outside the pad"
+    heights = (rings[0] if end == "start" else rings[-1])[:, 2]
+    if heights.max() < z - _LANDING_TOL:
+        return f"is {z - heights.max():g} um below it"
+    if heights.min() > z + _LANDING_TOL:
+        return f"is {heights.min() - z:g} um above it"
+    return "only grazes it"
+
+
+def check_sheet_landings(
+    resolved: Sequence[ResolvedWirebond],
+    stack: LayerStack,
+    polygons: Sequence[tuple],
+    *,
+    planar_conductors: bool = False,
+) -> None:
+    """Reject a wire that does not touch the conductor sheet it should land on.
+
+    A conductor is a sheet at the bottom of its layer when
+    ``planar_conductors=True`` or when its layer is too thin for a volume. A wire
+    lands on the top of the layer unless its anchor has a ``z``, so it can be left
+    open above the sheet. The swept solid is what counts, not its centerline: a
+    horizontal wire can touch the sheet with its anchor above or below it.
 
     Args:
         resolved: The wirebonds of the mesh.
         stack: The layer stack of the mesh.
+        polygons: The ``(polygon key, x, y, holes)`` tuples of the geometry.
+        planar_conductors: Whether every conductor is meshed as a sheet.
 
     Raises:
-        ValueError: If the end of a wire is above the sheet it should land on.
+        ValueError: If an end of a wire does not touch the sheet of its layer.
     """
     for wirebond in resolved:
-        for end, anchor, layer_name in (
-            ("start", wirebond.start, wirebond.start_layer),
-            ("end", wirebond.end, wirebond.end_layer),
-        ):
+        landings: tuple[tuple[Literal["start", "end"], str | None], ...] = (
+            ("start", wirebond.start_layer),
+            ("end", wirebond.end_layer),
+        )
+        for end, layer_name in landings:
             layer = stack.layers.get(layer_name) if layer_name else None
             if layer is None or layer.layer_type != "conductor":
                 continue
-            gap = float(anchor[2]) - wirebond.embed_depth - float(layer.zmin)
-            if gap > _LANDING_TOL:
-                raise ValueError(
-                    f"Wirebond {wirebond.name!r}: with planar_conductors=True the "
-                    f"layer {layer_name!r} is a sheet at z={layer.zmin:g} um, and "
-                    f"the {end} of the wire is {gap:g} um above it. Give the anchor "
-                    f"z={layer.zmin:g} or mesh with planar_conductors=False."
+            too_thin = float(layer.thickness) < MIN_VOLUME_THICKNESS_UM
+            if not (planar_conductors or too_thin):
+                continue
+            drawn = [
+                make_valid(
+                    Polygon(
+                        np.column_stack([xs, ys]),
+                        [np.column_stack(hole) for hole in holes or []],
+                    )
                 )
+                for key, xs, ys, holes in polygons
+                if layer_name in {i["name"] for i in get_layer_infos(stack, key)}
+            ]
+            pads = [part for part in get_parts(unary_union(drawn)) if part.area > 0]
+            if not pads:
+                continue
+            z = float(layer.zmin)
+            error = _sheet_landing_error(wirebond, end, pads, z)
+            if error is None:
+                continue
+            if too_thin:
+                reason = f"is {float(layer.thickness):g} um thick, so it is meshed as"
+                hint = ""
+            else:
+                reason = "is, with planar_conductors=True,"
+                hint = " or mesh with planar_conductors=False"
+            raise ValueError(
+                f"Wirebond {wirebond.name!r}: the layer {layer_name!r} {reason} a "
+                f"sheet at z={z:g} um, and the {end} of the wire {error}. Give the "
+                f"anchor z={z:g}{hint}."
+            )
 
 
 def _loop_basis(start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1164,7 +1260,7 @@ def add_wirebond_occ(kernel, resolved: ResolvedWirebond) -> list[int]:
 __all__ = [
     "ResolvedWirebond",
     "add_wirebond_occ",
-    "check_planar_landings",
+    "check_sheet_landings",
     "lookup_conductivity",
     "resolve_wirebond",
     "resolve_wirebonds",

@@ -37,7 +37,7 @@ from .nets import Nets, extract_nets
 from .symmetry import clamp_xy_bounds
 from .wirebond import (
     add_wirebond_occ,
-    check_planar_landings,
+    check_sheet_landings,
     resolve_wirebonds,
     wirebond_domain_error,
     wirebond_net_links,
@@ -1735,8 +1735,12 @@ def generate_mesh(
         driven_config=driven_config,
         eigenmode_config=eigenmode_config,
     )
-    if planar_conductors:
-        check_planar_landings(resolved_wirebonds, stack)
+    check_sheet_landings(
+        resolved_wirebonds,
+        stack,
+        geometry.polygons,
+        planar_conductors=planar_conductors,
+    )
 
     # Terminals by net: find the nets and make sure that via merging keeps them
     # apart, before any meshing work is done.

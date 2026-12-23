@@ -15,11 +15,11 @@ import pytest
 from gsim.common.stack import Layer, LayerStack
 from gsim.palace import DrivenSim, ElectrostaticSim, WirebondAnchor, WirebondConfig
 from gsim.palace.mesh.generator import generate_mesh
+from gsim.palace.mesh.geometry import extract_geometry
 from gsim.palace.mesh.nets import extract_nets
 from gsim.palace.mesh.wirebond import (
-    ResolvedWirebond,
     add_wirebond_occ,
-    check_planar_landings,
+    check_sheet_landings,
     lookup_conductivity,
     resolve_wirebond,
     resolve_wirebonds,
@@ -99,6 +99,7 @@ def _mesh(
     *,
     simulation_type: str = "driven",
     fmin: float = 10e9,
+    planar_conductors: bool = False,
 ):
     stack = _stack()
     driven = (
@@ -122,6 +123,7 @@ def _mesh(
         airbox_z_below=0.0,
         airbox_margin_x=100.0,
         airbox_margin_y=100.0,
+        planar_conductors=planar_conductors,
         verbosity=0,
     )
 
@@ -996,32 +998,123 @@ def test_wirebond_conductivity_falls_back_to_builtin_material(
     assert entry["Conductivity"] == pytest.approx(4.1e7)
 
 
-def _resolved(**overrides) -> list[ResolvedWirebond]:
-    return resolve_wirebonds([_wirebond(**overrides)], _stack())
+def _at(z: float) -> dict:
+    """Anchors of both ends at the height ``z``."""
+    return {
+        "start": WirebondAnchor(0.0, 0.0, z=z, gds_layer=(1, 0)),
+        "end": WirebondAnchor(500.0, 0.0, z=z, gds_layer=(1, 0)),
+    }
+
+
+def _flat_wire(z: float) -> WirebondConfig:
+    """A horizontal wire of 8 um from one pad to the other."""
+    return _wirebond(
+        profile="custom",
+        waypoints=[(0.0, 0.0), (500.0, 0.0)],
+        height=None,
+        diameter=8.0,
+        **_at(z),
+    )
+
+
+def _check_landings(config: WirebondConfig, stack: LayerStack | None = None, **kwargs):
+    stack = stack or _stack()
+    polygons = extract_geometry(_pads_component(), stack).polygons
+    check_sheet_landings(resolve_wirebonds([config], stack), stack, polygons, **kwargs)
+
+
+def _shared_edges_on_pads(mesh_path: Path) -> list[int]:
+    """Mesh edges that the wire and the metal share, on the left and right pad."""
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Verbosity", 0)
+        gmsh.open(str(mesh_path))
+        edges: dict[str, set] = {"wire": set(), "metal": set()}
+        for dim, tag in gmsh.model.getPhysicalGroups(2):
+            name = gmsh.model.getPhysicalName(dim, tag)
+            kind = "wire" if "wirebond" in name else "metal" if "m1" in name else None
+            if kind is None:
+                continue
+            for entity in gmsh.model.getEntitiesForPhysicalGroup(dim, tag):
+                _, _, nodes = gmsh.model.mesh.getElements(2, entity)
+                for corner in np.concatenate(nodes).reshape(-1, 3):
+                    for pair in ((0, 1), (1, 2), (2, 0)):
+                        edges[kind].add(frozenset(int(corner[k]) for k in pair))
+        middles = [
+            np.mean([gmsh.model.mesh.getNode(node)[0][0] for node in edge])
+            for edge in edges["wire"] & edges["metal"]
+        ]
+        return [sum(x < 250.0 for x in middles), sum(x >= 250.0 for x in middles)]
+    finally:
+        gmsh.finalize()
+
+
+def _planar_mesh(tmp_path: Path, config: WirebondConfig) -> list[int]:
+    result = _mesh(tmp_path, [config], planar_conductors=True)
+    return _shared_edges_on_pads(Path(result.mesh_path))
 
 
 def test_a_wire_above_the_sheet_of_a_planar_conductor_is_rejected(tmp_path):
     """The sheet is at the bottom of the layer and the wire lands on its top."""
     with pytest.raises(ValueError, match=r"start of the wire is 1 um above it"):
-        generate_mesh(
-            _pads_component(),
-            _stack(),
-            [],
-            tmp_path,
-            wirebonds=[_wirebond()],
-            planar_conductors=True,
-        )
+        _planar_mesh(tmp_path, _wirebond())
 
 
-def test_a_wire_that_reaches_the_sheet_of_a_planar_conductor_is_accepted():
-    at_sheet = {
-        "start": WirebondAnchor(0.0, 0.0, z=0.0, gds_layer=(1, 0)),
-        "end": WirebondAnchor(500.0, 0.0, z=0.0, gds_layer=(1, 0)),
-    }
-    check_planar_landings(_resolved(**at_sheet), _stack())
-    check_planar_landings(_resolved(embed_depth=1.0), _stack())
-    with pytest.raises(ValueError, match=r"end of the wire is 1 um above it"):
-        check_planar_landings(_resolved(start=at_sheet["start"]), _stack())
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(_wirebond(**_at(0.0)), id="anchor-at-the-sheet"),
+        pytest.param(_wirebond(embed_depth=1.0), id="embedded"),
+        pytest.param(_flat_wire(1.0), id="flat-axis-above"),
+        pytest.param(_flat_wire(-1.0), id="flat-axis-below"),
+    ],
+)
+def test_a_wire_that_touches_the_sheet_is_connected_in_the_mesh(tmp_path, config):
+    left, right = _planar_mesh(tmp_path, config)
+    assert left > 0
+    assert right > 0
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        (_flat_wire(-7.0), r"start of the wire is 2\.6\d* um below it"),
+        (_flat_wire(6.0), r"start of the wire is 1\.6\d* um above it"),
+        (
+            _wirebond(start=_at(0.0)["start"]),
+            "end of the wire is 1 um above it",
+        ),
+        (
+            _wirebond(
+                start=WirebondAnchor(-80.0, 0.0, z=0.0, gds_layer=(1, 0)),
+                end=_at(0.0)["end"],
+            ),
+            "start of the wire crosses it outside the pad",
+        ),
+    ],
+)
+def test_a_wire_that_misses_the_sheet_is_rejected(config, message):
+    with pytest.raises(ValueError, match=message):
+        _check_landings(config, planar_conductors=True)
+
+
+def test_a_wire_that_only_grazes_the_sheet_is_rejected():
+    radius = resolve_wirebond(_flat_wire(0.0), _stack()).cross_section_radius
+    with pytest.raises(ValueError, match="start of the wire only grazes it"):
+        _check_landings(_flat_wire(radius), planar_conductors=True)
+    _check_landings(_flat_wire(0.9 * radius), planar_conductors=True)
+
+
+def test_a_layer_too_thin_for_a_volume_is_a_sheet_too():
+    stack = _stack()
+    stack.layers["m1"].zmax = 0.01
+    stack.layers["m1"].thickness = 0.01
+    with pytest.raises(ValueError, match=r"0\.01 um thick") as error:
+        _check_landings(_wirebond(), stack)
+    assert "planar_conductors" not in str(error.value)
+    _check_landings(_wirebond(**_at(0.0)), stack)
+    # the metal of 1 um is a volume, so the wire lands on its top
+    _check_landings(_wirebond())
 
 
 def test_electrostatic_cross_section_rejects_wirebonds(tmp_path):
@@ -1046,3 +1139,19 @@ def test_diagonal_conductivity_of_a_wire_is_rejected():
     with pytest.raises(ValueError, match="diagonal conductivity"):
         lookup_conductivity("wire", materials=materials)
     assert lookup_conductivity("equal", materials=materials) == 1e7
+
+
+@pytest.mark.parametrize(
+    ("conductor_model", "simulation_type"),
+    [("pec", "driven"), ("auto", "magnetostatic")],
+)
+def test_a_perfect_conductor_wire_takes_a_diagonal_conductivity(
+    conductor_model, simulation_type
+):
+    stack = _stack()
+    stack.materials["gold"]["conductivity"] = [1e7, 2e7, 3e7]
+    config = _wirebond(conductor_model=conductor_model)
+    wire = resolve_wirebond(config, stack, simulation_type=simulation_type)
+    assert wire.conductor_model == "pec"
+    with pytest.raises(ValueError, match="diagonal conductivity"):
+        resolve_wirebond(_wirebond(conductor_model="solve_inside"), stack)
