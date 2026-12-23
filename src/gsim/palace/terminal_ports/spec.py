@@ -261,7 +261,9 @@ def _detour_path(
     headroom = d_v1 - top
     if gap <= 0.0 or headroom <= 0.0:
         return None
-    # A sheet terminal is left from its edge; a thick one from just off its wall.
+    # A sheet terminal is left from its edge, not from a hair off it: the field
+    # goes as 1/sqrt(distance) there, so a path that starts at a thousandth of
+    # the gap misses 2 % of the voltage. A thick one is left from just off its wall.
     leave = fraction if tv1 == tv0 else max(fraction, _WALL_CLEARANCE_FRACTION)
     x_exit = face + direction * leave * _least_span(gap, tv1 - tv0)
     rise = min(0.5 * headroom, gap)

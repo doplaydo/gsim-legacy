@@ -1,10 +1,23 @@
 """Palace boundary-mode thin-film CPW against an independent reference.
 
 A zero-thickness CPW on silicon (eps_r 11.45, 500 um) is solved with
-``add_sheet_impedance`` on every metal sheet at 6 GHz. The reference is
-``L' = L'_geo + L'_k`` with ``L'_k`` from an independent thin-sheet solver and
-``C'`` from conformal mapping, giving ``Z0 = sqrt(L'/C')`` and
-``n_eff = c sqrt(L' C')``. The cached numbers below are those reference values.
+``add_sheet_impedance`` on every metal sheet at 6 GHz. The reference numbers are
+the quasi-TEM values of ``test_thin_film_cpw_reference.py``: ``L'`` from an
+integral equation for the sheet currents and ``C'`` from conformal mapping. That
+module says how they are made and makes them again on every test run.
+
+Palace at commit 295645f (November 2026, before v0.20.0) with this geometry and
+mesh gave, on 36475 triangles of order 2 for the first case:
+
+=================  ==============  ========  ================  ========
+case               Z0 (ohm)        error     n_eff             error
+=================  ==============  ========  ================  ========
+10/6, geometric    50.52 (50.91)   -0.8 %    2.4949 (2.4951)   -0.01 %
+10/6, 23.2 pH/sq   134.76 (135.20) -0.3 %    6.6464 (6.6262)   +0.3 %
+4/2.5, 23.2 pH/sq  200.66 (201.72) -0.5 %    9.8224 (9.7717)   +0.5 %
+=================  ==============  ========  ================  ========
+
+The reference is in brackets, and Z0 is ``Z_PV``, from power and voltage.
 
 Marked ``palace_local`` because each case launches Palace. Run with::
 
@@ -20,13 +33,16 @@ from gsim.common.stack.extractor import Layer, LayerStack
 from gsim.palace import BoundaryModeSim
 from gsim.palace.line_impedance import line_impedance_paths
 from gsim.palace.runtime import resolve_palace_binary
+from tests.palace.test_thin_film_cpw_reference import (
+    CASES,
+    EPS_SI,
+    GROUND_UM,
+    SUBSTRATE_UM,
+)
 
 pytestmark = pytest.mark.palace_local
 
 FREQ = 6e9
-EPS_SI = 11.45
-SUBSTRATE_UM = 500.0
-GROUND_UM = 500.0
 HALF_UM = 2000.0
 AIR_UM = 1000.0
 FILM_UM = 0.004
@@ -36,13 +52,6 @@ MESH_UM = 0.25
 SEARCH_N_EFF = 2.4951
 Z0_RTOL = 0.015
 N_EFF_RTOL = 0.01
-
-# (strip width um, gap um, sheet inductance pH/sq, reference Z0 ohm, reference n_eff)
-CASES = {
-    "10_6_geometric": (10.0, 6.0, 0.0, 50.909, 2.4951),
-    "10_6_kinetic": (10.0, 6.0, 23.2, 135.199, 6.62623),
-    "4_2.5_kinetic": (4.0, 2.5, 23.2, 201.717, 9.77166),
-}
 
 
 def _binary_available() -> bool:
