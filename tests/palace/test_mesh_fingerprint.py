@@ -17,7 +17,12 @@ from gsim.palace._mesh_fingerprint import (
     mesh_inputs_fingerprint,
     port_geometry,
 )
-from gsim.palace.models import PECBlockConfig, SymmetryPlaneConfig
+from gsim.palace.models import (
+    PECBlockConfig,
+    SymmetryPlaneConfig,
+    WirebondAnchor,
+    WirebondConfig,
+)
 from gsim.palace.models.ports import (
     CPWPortConfig,
     PortConfig,
@@ -36,6 +41,7 @@ def _fingerprint(c=None, st=None, ports=(), **kwargs) -> dict[str, str]:
         pec_blocks=kwargs.get("pec_blocks", []),
         symmetry_planes=kwargs.get("symmetry_planes", []),
         port_configs=list(ports),
+        wirebonds=kwargs.get("wirebonds", []),
     )
 
 
@@ -198,6 +204,45 @@ def test_port_geometry_keeps_only_what_shapes_the_port_surface(cfg, expected) ->
     assert port_geometry(cfg) == expected
 
 
+def _strap(height: float = 100.0, name: str = "strap") -> WirebondConfig:
+    return WirebondConfig(
+        name=name,
+        start=WirebondAnchor(2.0, 2.0, layer="m1"),
+        end=WirebondAnchor(8.0, 2.0, layer="m1"),
+        profile="jedec4",
+        height=height,
+        diameter=5.0,
+        conductor_model="pec",
+    )
+
+
+def test_wirebonds_enter_the_fingerprint_by_name() -> None:
+    bond = _strap()
+    fp = _fingerprint(wirebonds=[bond])
+
+    assert "wirebond:strap" in fp
+    payload = json.loads(fp["wirebond:strap"])
+    assert payload["height"] == 100.0
+    assert payload["start"]["layer"] == "m1"
+
+    changed = _fingerprint(wirebonds=[_strap(height=120.0)])
+    assert {key for key in fp if fp[key] != changed[key]} == {"wirebond:strap"}
+
+    st = stack()
+    st.materials["aluminum"]["conductivity"] = 5.0e7
+    assert _fingerprint(st=st, wirebonds=[bond]) == fp
+
+
+def test_describe_changes_names_added_removed_and_changed_wirebonds() -> None:
+    recorded = _fingerprint(wirebonds=[_strap()])
+    current = _fingerprint(wirebonds=[_strap(height=120.0), _strap(name="extra")])
+
+    assert describe_changes(recorded, current) == [
+        "wirebond 'strap'",
+        "wirebond 'extra' (added)",
+    ]
+
+
 def test_port_settings_leave_the_fingerprint_unchanged() -> None:
     other = [
         PortConfig(
@@ -276,6 +321,7 @@ def test_describe_changes_of_equal_fingerprints_is_empty() -> None:
 def test_describe_changes_labels_every_key_in_section_order() -> None:
     keys = [
         "port:o1",
+        "wirebond:bond",
         "symmetry_plane",
         "material:sio2",
         "layer:metal1",
@@ -297,6 +343,7 @@ def test_describe_changes_labels_every_key_in_section_order() -> None:
         "airbox (set_airbox)",
         "PEC blocks (add_pec)",
         "symmetry plane",
+        "wirebond 'bond'",
         "port 'o1' geometry",
     ]
 

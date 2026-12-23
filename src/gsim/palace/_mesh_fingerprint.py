@@ -42,6 +42,7 @@ _SECTIONS: tuple[tuple[str, str], ...] = (
     ("airbox", "airbox (set_airbox)"),
     ("pec_blocks", "PEC blocks (add_pec)"),
     ("symmetry_plane", "symmetry plane"),
+    ("wirebond:", "wirebond '{}'"),
     ("port:", "port '{}' geometry"),
 )
 
@@ -165,6 +166,7 @@ def mesh_inputs_fingerprint(
     pec_blocks: Iterable[Any],
     symmetry_planes: Iterable[Any],
     port_configs: Iterable[PortDeclaration],
+    wirebonds: Iterable[Any] = (),
 ) -> dict[str, str]:
     """Record the inputs that shape a mesh, one canonical string per input.
 
@@ -176,6 +178,7 @@ def mesh_inputs_fingerprint(
         symmetry_planes: The symmetry planes.
         port_configs: Every port declaration: lumped, CPW, wave and
             two-terminal ports, in that order.
+        wirebonds: The ``add_wirebond`` declarations, in declaration order.
 
     Returns:
         ``{key: value}``. ``geometry`` is a sha256 hex digest (``"none"``
@@ -221,6 +224,11 @@ def mesh_inputs_fingerprint(
         ]
     )
 
+    for wirebond in wirebonds:
+        fingerprint[f"wirebond:{wirebond.name}"] = _canonical(
+            wirebond.model_dump(mode="json")
+        )
+
     ports: dict[str, list[tuple]] = {}
     for cfg in port_configs:
         key, geometry = port_geometry(cfg)
@@ -256,10 +264,10 @@ def describe_changes(
             prefix, _, name = key.partition(":")
             if (f"{prefix}:" if name else prefix) != section:
                 continue
-            if section == "port:" and key not in recorded:
-                labels.append(f"port '{name}' (added)")
-            elif section == "port:" and key not in current:
-                labels.append(f"port '{name}' (removed)")
+            if section in ("port:", "wirebond:") and key not in recorded:
+                labels.append(f"{section[:-1]} '{name}' (added)")
+            elif section in ("port:", "wirebond:") and key not in current:
+                labels.append(f"{section[:-1]} '{name}' (removed)")
             else:
                 labels.append(label.format(name))
     return labels

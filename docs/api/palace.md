@@ -773,6 +773,72 @@ Errors report the path, column and one-based **data row**, excluding the header
 and blank lines. NaN, positive infinity and empty numeric cells raise `ValueError`;
 phase and frequency must be finite, while dB magnitudes permit negative infinity.
 
+## Wirebonds
+
+3-D wirebonds bridge conductors that are separate on a 2-D layout layer, such as a
+chip pad and a package lead or two ground planes across an etched lane. Add one with
+`sim.add_wirebond(start, end, ...)`; the anchors can be ports, port names or `(x, y, z)` /
+`(x, y)` coordinates. Port anchors take their height from the stack layer unless
+`start_z` / `end_z` or `start_layer` / `end_layer` override it.
+
+```python
+sim = pa.DrivenSim()
+sim.set_geometry(component)
+sim.set_stack(stack)
+sim.add_wirebond(
+    "chip_signal",
+    "package_signal",
+    height=150.0,
+    profile="jedec4",
+    diameter=25.0,
+    material="gold",
+    conductor_model="auto",
+)
+sim.mesh()
+```
+
+The centerline follows `profile="jedec4"`, `"jedec5"`, `"low"` or `"custom"`
+(with local `(s, z)` `waypoints`). Bends are tangent circular fillets and the ends
+land vertically on the pads, so the loop keeps the requested `height` and the
+sweep has no grazing-angle slivers. The cross-section defaults to an equal-area
+hexagon; `cross_section="oct"`, `"circle"` or `"ribbon"` (with `ribbon_width` and
+`ribbon_thickness`) are also available. Use `sizing="equal_perimeter"` when
+high-frequency surface resistance matters more than DC resistance. See
+[`WirebondConfig`][gsim.palace.WirebondConfig] for all fields and defaults.
+
+`material` is looked up first in the current stack's `materials`, then in gsim's
+built-in material database, so a stack override wins and the database supplies a
+default conductivity when the stack does not list the metal.
+
+`conductor_model` selects how Palace treats the wire:
+
+- `"pec"` makes a hollow perfect-conductor boundary. The wire interior is excluded
+  from the meshed material.
+- `"surface_impedance"` makes a hollow skin with Palace's thick-wall impedance
+  boundary (no `Thickness`), for frequencies where the wire shows a clear skin effect.
+- `"solve_inside"` meshes the conductor volume with the material conductivity, for
+  lower frequencies or surface-impedance comparisons.
+- `"auto"` (the default) picks surface impedance when the wire radius exceeds 8
+  skin depths at the lowest simulated frequency and `solve_inside` otherwise.
+  Magnetostatic simulations force PEC and reject lossy models.
+
+`"auto"` is resolved when the mesh is built, from the driven `fmin` or the
+eigenmode target. It does not follow a later `set_driven()` on its own: change
+`conductor_model` explicitly or rebuild the mesh after changing the sweep.
+
+A wirebond whose anchors land on different nets joins them in electrostatic net
+extraction; `net="terminal_name"` assigns it to a terminal explicitly.
+
+Each wirebond becomes the physical group `wirebond_<name>` in the mesh, and
+`sim.mesh_groups` records its surface or volume. Re-adding a wirebond with an
+existing `name` replaces it; if the new declaration fails validation, the old
+wirebond stays in place. `sim.plot_wirebonds_3d()` and
+`sim.export_wirebonds_3d("preview.glb")` show the loop without meshing, and
+`sim.export_gmsh_geometry("wirebonds.brep")` writes the layout conductors and
+wirebond solids for inspection in Gmsh. See the [wirebond transitions
+notebook](../nbs/palace_wirebond.md) and the [QPDK resonator with
+wirebonds](../nbs/palace_qpdk_wirebonds.md) for worked examples.
+
 ## Mesh
 
 Presets select mesh-size targets near conductors and in the bulk. Explicit

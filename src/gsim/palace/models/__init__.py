@@ -56,6 +56,7 @@ from gsim.palace.models.solver import (
 )
 from gsim.palace.models.stack import MaterialConfig
 from gsim.palace.models.symmetry import SymmetryPlaneConfig
+from gsim.palace.models.wirebond import WirebondAnchor, WirebondConfig
 
 __all__ = [
     "BoundaryModeConfig",
@@ -92,4 +93,6 @@ __all__ = [
     "TwoTerminalPortConfig",
     "ValidationResult",
     "WavePortConfig",
+    "WirebondAnchor",
+    "WirebondConfig",
 ]

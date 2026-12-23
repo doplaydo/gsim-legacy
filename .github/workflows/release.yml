@@ -71,8 +71,9 @@ jobs:
         body_path: ${{ runner.temp }}/gsim-release-notes.md
         generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
         files: dist/*
-    # GITHUB_TOKEN can trigger workflow_dispatch after publishing a release.
     - name: Refresh published-release docs
+      # GITHUB_TOKEN can trigger workflow_dispatch after publishing a release.
+
       env:
         GH_TOKEN: ${{ github.token }}
       run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main
