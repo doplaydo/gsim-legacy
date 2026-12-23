@@ -1374,8 +1374,9 @@ def _fsv_from(where: str, doc: object) -> FSVComparison:
     expected_gdm = np.hypot(measures["adm"].pointwise, measures["fdm"].pointwise)
     # hypot is not correctly rounded, so its last bit depends on the platform.
     gdm = measures["gdm"].pointwise
-    low = np.nextafter(expected_gdm, -np.inf)
-    high = np.nextafter(expected_gdm, np.inf)
+    with np.errstate(under="ignore", over="ignore"):  # a step from 0 is subnormal
+        low = np.nextafter(expected_gdm, -np.inf)
+        high = np.nextafter(expected_gdm, np.inf)
     if not ((low <= gdm) & (gdm <= high)).all():
         _fail(
             _join(_join(where, "gdm"), "pointwise"),

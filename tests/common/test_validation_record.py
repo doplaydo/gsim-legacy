@@ -1394,6 +1394,17 @@ def test_gdm_may_differ_from_hypot_by_one_step():
                 _refused(doc, r"comparisons\[0\]\.fsv\.gdm\.pointwise", "hypot")
 
 
+def test_identical_curves_are_read_back_with_strict_numpy_errors(tmp_path):
+    x = np.linspace(0.0, 1.0, N)
+    fsv = fsv_comparison(np.ones(N), np.ones(N), x1=x, x2=x)
+    assert not fsv.gdm.pointwise.any()
+    comparison = Comparison(quantity="t", reference="meas", fsv=fsv)
+    record = make_record(comparisons=[comparison])
+    path = write_validation_record(tmp_path / "record", record)
+    with np.errstate(all="raise"):
+        assert read_validation_record(path).to_dict() == record.to_dict()
+
+
 def test_record_level_checks_rerun_on_load(tmp_path):
     _fails(
         tmp_path,
