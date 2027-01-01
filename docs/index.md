@@ -38,6 +38,8 @@ result.plot_plotly()
 
 [Start with the MMI tutorial](nbs/fdtd_mmi_gpdk.md) or read the [GDSFactory FDTD guide](api/fdtd.md).
 
+See how [ten FDTD simulations compare with analytical solutions](fdtd-validation.md).
+
 ## GDSFactory FDTD roadmap
 
 Over the next six months, we plan to add:
