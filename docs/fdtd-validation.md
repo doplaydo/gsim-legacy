@@ -2,7 +2,7 @@
 
 We tested GDSFactory+ FDTD on ten problems with known analytical solutions.
 The tests cover reflection, guided modes, propagation in vacuum, cavity resonances and scattering.
-Each comparison uses the grid and source listed under **Methods**.
+The reported differences apply to the grids and sources listed under **Methods**.
 
 The blue curve shows the 3D simulation. The dashed orange curve or marker shows the analytical prediction.
 In the domain views, hatching marks the perfectly matched layer (PML) and purple marks the response monitor.
@@ -141,8 +141,9 @@ surface. A vacuum run gives E₀ for R = |(E − E₀)/E₀|² at 201 wavelength
 
 ## Reflection at an angle
 
-At an air–glass interface, the TM reflection vanishes at **Brewster’s angle (56.31°)**.
-The TE reflection remains finite. The curves show the angular components of one beam centered at 24°.
+At **Brewster’s angle (56.31°)**, the Fresnel equations predict zero TM reflectance at the air–glass interface.
+The simulation gives **0.00014% for TM** and **14.71% for TE**. Both curves come from the angular
+components of one Gaussian beam centered at 24°.
 
 <div class="fdtd-views">
 <div>
