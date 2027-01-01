@@ -16,6 +16,7 @@ nav = [
       { "Romero-García Visible MMI" = "nbs/fdtd_romero_visible_mmi.md" },
       { "Sacher Visible MMI" = "nbs/fdtd_sacher_visible_mmi.md" }
     ] },
+    { "Analytical validation" = "fdtd-validation.md" },
     { "FDTD Benchmark" = "fdtd-benchmark.md" },
     { "Meep: 3D Directional Coupler" = "nbs/meep_dc.md" },
     { "Meep: 2D Grating Coupler" = "nbs/meep_2d_xz_gc.md" }
@@ -112,6 +113,7 @@ full_output = "llms-full.txt"
   "api/*.md",
   "transmission_line_analysis.md",
   "emx_proc_import.md",
+  "fdtd-validation.md",
   "palace-validation.md",
   "palace_wave_ports.md",
   "palace_benchmarks.md",
