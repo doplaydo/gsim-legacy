@@ -85,7 +85,9 @@ jobs:
       env:
         NOTEBOOK: ${{ matrix.notebook }}
       run: |
-        uv sync --no-default-groups --group docs
+        # The first sync also locks optional dependencies. With NumPy 2.6,
+        # CadQuery resolves to Numba 0.53.1, which cannot build on Python 3.12.
+        uv sync --no-default-groups --group docs --exclude-newer-package numpy=2026-12-23
         case "$NOTEBOOK" in
           nbs/thermal_*.ipynb)
             uv sync --no-default-groups --group docs --extra femwell
