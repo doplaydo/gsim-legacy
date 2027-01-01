@@ -12,6 +12,12 @@ positive values in red. Select a plot to open the full image.
 <!-- markdownlint-disable MD033 -->
 
 <style>
+.md-typeset h2 .fdtd-icon {
+  width: 3.8rem;
+  margin: 0 .4rem 0 0;
+  vertical-align: middle;
+  border-radius: .35rem;
+}
 .fdtd-views {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.24fr) minmax(0, 1fr);
@@ -25,35 +31,92 @@ positive values in red. Select a plot to open the full image.
   font-size: .68rem;
   line-height: 1.4;
 }
-.fdtd-views > div { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; gap: .25rem; }
+.fdtd-views > div {
+  display: grid;
+  min-width: 0;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+}
 .fdtd-views > div + div { border-left: 1px solid #e5e7eb; padding-left: .4rem; }
-.fdtd-views span { align-self: center; }
+.fdtd-views > div > span, .fdtd-views > div > strong { align-self: center; }
 .fdtd-views small { font-size: .6rem; color: #475569; }
 .fdtd-views a { display: block; cursor: zoom-in; }
-.fdtd-views img { display: block; width: 100%; margin: auto; }
+.fdtd-views a img { display: block; width: 100%; margin: auto; }
+.fdtd-spatial {
+  display: grid;
+  grid-template-columns: 1fr minmax(2.4rem, 27%);
+  align-items: center;
+  text-align: left;
+  padding-inline: .15rem;
+}
+.fdtd-spatial img { grid-area: 1 / 2 / 3; width: 100%; margin: 0; }
+.fdtd-key, .fdtd-scale {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .55rem;
+  align-content: start;
+  padding-inline: .15rem;
+  color: #334155;
+  font-size: .58rem;
+}
+.fdtd-key span { display: inline-flex; gap: .24rem; align-items: center; }
+.fdtd-key span::before {
+  content: "";
+  width: .56rem;
+  height: .56rem;
+  border: 1px solid #345b972e;
+  border-radius: 2px;
+  background: var(--swatch);
+}
+.fdtd-key .pml::before { background: repeating-linear-gradient(135deg, #e1ecf7 0 2.5px, #89a8c8 2.5px 3.5px); }
+.fdtd-key .line::before { width: .9rem; height: 0; border: 0; border-top: 2px dashed #6730ba; }
+.fdtd-key .point::before { width: .38rem; height: .38rem; background: #6730ba; }
+.fdtd-key .probe::before { border: 2px solid #6730ba; }
+.fdtd-key .flux::before { border: 1.5px dashed #6730ba; }
+.fdtd-scale { justify-content: center; align-items: center; gap: .25rem; }
+.fdtd-scale i {
+  width: 35%;
+  height: .36rem;
+  border-radius: 2px;
+  background: linear-gradient(to right, #14459a, #f8f8f8, #c93523);
+}
 .fdtd-detail { display: block; background: white; max-width: 24rem; margin: auto; }
+.fdtd-detail .fdtd-spatial { color: #17243b; padding: .35rem; grid-template-columns: 1fr 3rem; }
 @media (max-width: 720px) {
   .fdtd-views { grid-template-columns: 1fr; gap: .65rem; }
+  .fdtd-views > div { grid-row: auto; grid-template-rows: auto 1fr auto; gap: .35rem; }
   .fdtd-views > div + div { border: 0; border-top: 1px solid #e5e7eb; padding: .65rem 0 0; }
-  .fdtd-views img { max-width: 17rem; }
+  .fdtd-views a img { max-width: 17rem; }
+  .fdtd-views .fdtd-spatial { grid-template-columns: 1fr 3rem; }
+  .fdtd-key { justify-content: center; }
 }
 </style>
 
-## Quarter-wave coating
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-coating.png" alt=""> Quarter-wave coating
 
 At **1550 nm**, destructive interference cancels the reflection in the analytical model.
 The simulation gives **0.0026% reflectance** at this wavelength.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XZ (µm), y = 20 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/coating-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/coating-domain.png"
      alt="Quarter-wave coating, simulation domain, XZ with PML and response monitor">
 </a>
 </span>
-<small>XZ (µm), y = 20 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Air</span>
+<span style="--swatch: #83baf1">n = 1.55</span>
+<span style="--swatch: #1c5896">n = 2.4025</span>
+<span class="pml">PML</span>
+<span class="line">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Reflectance</strong>
@@ -66,14 +129,18 @@ The simulation gives **0.0026% reflectance** at this wavelength.
 <small>Normal incidence</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eₓ) · 1550 nm</strong>
+<small>XZ (µm), y = 20 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/coating-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/coating-field.png"
      alt="Quarter-wave coating, XZ, linear scale, Re(Eₓ) at 1550 nm">
 </a>
 </span>
-<small>XZ (µm), y = 20 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −2400<i></i>≥ 2400</div>
 </div>
 </div>
 
@@ -89,21 +156,31 @@ run gives E₀ for R = |(E − E₀)/E₀|² at 201 wavelengths.</p>
 <p><strong>Field</strong> Linear scale in solver units from −2400 to +2400.</p>
 </details>
 
-## Multilayer dielectric mirror
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-mirror.png" alt=""> Multilayer dielectric mirror
 
 Four pairs of alternating high- and low-index layers reflect **93.56%** of the incident power
 at 1550 nm. The transfer matrix predicts **93.50%**.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XZ (µm), y = 15 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/mirror-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/mirror-domain.png"
      alt="Multilayer dielectric mirror, simulation domain, XZ with PML and response monitor">
 </a>
 </span>
-<small>XZ (µm), y = 15 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Air</span>
+<span style="--swatch: #1c5896">n = 2.5833</span>
+<span style="--swatch: #83baf1">n = 1.55</span>
+<span class="pml">PML</span>
+<span class="line">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Reflectance</strong>
@@ -116,14 +193,18 @@ at 1550 nm. The transfer matrix predicts **93.50%**.
 <small>Normal incidence</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eₓ) · 1550 nm</strong>
+<small>XZ (µm), y = 15 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/mirror-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/mirror-field.png"
      alt="Multilayer dielectric mirror, XZ, linear scale, Re(Eₓ) at 1550 nm">
 </a>
 </span>
-<small>XZ (µm), y = 15 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −2100<i></i>≥ 2100</div>
 </div>
 </div>
 
@@ -139,7 +220,7 @@ surface. A vacuum run gives E₀ for R = |(E − E₀)/E₀|² at 201 wavelength
 <p><strong>Field</strong> Linear scale in solver units from −2100 to +2100.</p>
 </details>
 
-## Reflection at an angle
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-interface.png" alt=""> Reflection at an angle
 
 At **Brewster’s angle (56.31°)**, the Fresnel equations predict zero TM reflectance at the air–glass interface.
 The simulation gives **0.00014% for TM** and **14.71% for TE**. Both curves come from the angular
@@ -147,14 +228,23 @@ components of one Gaussian beam centered at 24°.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>YZ (µm), x = 16 nm</small>
+<img src="assets/fdtd-validation/axes-yz.png" alt="y points right, z points up, x points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/fresnel-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/fresnel-domain.png"
      alt="Reflection at an angle, simulation domain, YZ with PML and response monitor">
 </a>
 </span>
-<small>YZ (µm), x = 16 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Air</span>
+<span style="--swatch: #1c5896">Glass n = 1.5</span>
+<span class="pml">PML</span>
+<span class="line">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>TE and TM reflectance</strong>
@@ -171,14 +261,18 @@ components of one Gaussian beam centered at 24°.
 <small>1550 nm</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eₓ) · 1550 nm</strong>
+<small>YZ (µm), x = 16 nm</small>
+<img src="assets/fdtd-validation/axes-yz.png" alt="y points right, z points up, x points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/fresnel-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/fresnel-field.png"
      alt="Reflection at an angle, YZ, linear scale, Re(Eₓ) at 1550 nm">
 </a>
 </span>
-<small>YZ (µm), x = 16 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −2000<i></i>≥ 2000</div>
 </div>
 </div>
 
@@ -194,21 +288,30 @@ source and 23.6 × 23.6 µm monitor sit 3.2 µm and 288 nm below the surface, re
 <p><strong>Field</strong> Linear scale in solver units from −2000 to +2000.</p>
 </details>
 
-## Slab waveguide, TE₀
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-slab.png" alt=""> Slab waveguide, TE₀
 
 The phase of the electric field along the silicon slab gives an effective index of
 **2.8586** at 1550 nm. The TE₀ dispersion relation gives **2.8577**.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XY (µm), z = 120 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/slab-te-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/slab-te-domain.png"
      alt="Slab waveguide · TE₀, simulation domain, XY with PML and response monitor">
 </a>
 </span>
-<small>XY (µm), z = 120 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Silica</span>
+<span style="--swatch: #1c5896">Si 225 nm</span>
+<span class="pml">PML</span>
+<span class="line">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Effective index</strong>
@@ -221,14 +324,18 @@ The phase of the electric field along the silicon slab gives an effective index 
 <small>TE₀</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eᵧ) · 1550 nm</strong>
+<small>XY (µm), z = 120 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/slab-te-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/slab-te-field.png"
      alt="Slab waveguide · TE₀, XY, linear scale, Re(Eᵧ) at 1550 nm">
 </a>
 </span>
-<small>XY (µm), z = 120 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −5.1<i></i>≥ 5.1</div>
 </div>
 </div>
 
@@ -243,8 +350,11 @@ Zahn, §8-7-2, Eq. 18</a> for silica cladding.</p>
 <p><strong>Grid</strong> 15 nm · 857 × 830 × 320 · 227,619,200 cells · 3D FDTD · Cloud</p>
 <p><strong>CPML</strong> 54 / 54 / 64 cells per face along x / y / z · extra damping off</p>
 <p><strong>Field</strong> Linear scale in solver units from −5.1 to +5.1.</p>
-<p><strong>Cross-section through the port (XZ)</strong></p>
 <div class="fdtd-detail">
+<div class="fdtd-spatial">
+<strong>Cross-section through the port (XZ)</strong>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <a href="assets/fdtd-validation/slab-port.png">
 <img loading="lazy" src="assets/fdtd-validation/slab-port.png"
      alt="XZ cross-section of the 225 nm silicon slab at the input port">
@@ -252,21 +362,30 @@ Zahn, §8-7-2, Eq. 18</a> for silica cladding.</p>
 </div>
 </details>
 
-## Slab waveguide, TM₀
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-slab.png" alt=""> Slab waveguide, TM₀
 
 Switching the input polarization excites the fundamental TM mode in the same slab.
 At 1550 nm, the simulated effective index is **2.0840** and the analytical value is **2.0864**.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XY (µm), z = 112.5 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/slab-tm-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/slab-tm-domain.png"
      alt="Slab waveguide · TM₀, simulation domain, XY with PML and response monitor">
 </a>
 </span>
-<small>XY (µm), z = 112.5 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Silica</span>
+<span style="--swatch: #1c5896">Si 225 nm</span>
+<span class="pml">PML</span>
+<span class="line">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Effective index</strong>
@@ -279,14 +398,18 @@ At 1550 nm, the simulated effective index is **2.0840** and the analytical value
 <small>TM₀</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(E<sub>z</sub>) · 1550 nm</strong>
+<small>XY (µm), z = 112.5 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/slab-tm-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/slab-tm-field.png"
      alt="Slab waveguide · TM₀, XY, linear scale, Re(Ez) at 1550 nm">
 </a>
 </span>
-<small>XY (µm), z = 112.5 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −3.5<i></i>≥ 3.5</div>
 </div>
 </div>
 
@@ -301,8 +424,11 @@ Zahn, §8-7-1, Eq. 8</a> for silica cladding.</p>
 <p><strong>Grid</strong> 20 nm · 642 × 622 × 240 · 95,837,760 cells · 3D FDTD · Cloud</p>
 <p><strong>CPML</strong> 40 / 40 / 48 cells per face along x / y / z · extra damping off</p>
 <p><strong>Field</strong> Linear scale in solver units from −3.5 to +3.5.</p>
-<p><strong>Cross-section through the port (XZ)</strong></p>
 <div class="fdtd-detail">
+<div class="fdtd-spatial">
+<strong>Cross-section through the port (XZ)</strong>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <a href="assets/fdtd-validation/slab-port.png">
 <img loading="lazy" src="assets/fdtd-validation/slab-port.png"
      alt="XZ cross-section of the 225 nm silicon slab at the input port">
@@ -310,7 +436,7 @@ Zahn, §8-7-1, Eq. 8</a> for silica cladding.</p>
 </div>
 </details>
 
-## Dipole in vacuum
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-dipole.png" alt=""> Dipole in vacuum
 
 The phase of a dipole field depends on the distance from the source.
 Between probes at 1.2 and 2.4 µm, the optical path at 1550 nm is **1173.76 nm**
@@ -318,14 +444,22 @@ in the simulation and **1173.38 nm** in the dipole solution.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XZ (µm), y = 12.5 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/dipole-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/dipole-domain.png"
      alt="Dipole in vacuum, simulation domain, XZ with PML and response monitor">
 </a>
 </span>
-<small>XZ (µm), y = 12.5 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Vacuum</span>
+<span class="pml">PML</span>
+<span class="point">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Optical path</strong>
@@ -338,14 +472,18 @@ in the simulation and **1173.38 nm** in the dipole solution.
 <small>2.4 µm from source</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eₓ) · 1550 nm</strong>
+<small>XZ (µm), y = 12.5 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/dipole-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/dipole-field.png"
      alt="Dipole in vacuum, XZ, linear scale, Re(Eₓ) at 1550 nm">
 </a>
 </span>
-<small>XZ (µm), y = 12.5 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −0.02<i></i>≥ 0.02</div>
 </div>
 </div>
 
@@ -369,21 +507,30 @@ Staelin, Eq. 10.2.6</a>.</p>
 </div>
 </details>
 
-## Field at the center of a dielectric sphere
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-sphere.png" alt=""> Field at the center of a dielectric sphere
 
 A dipole outside the sphere excites a field inside it. At 1550 nm, the phase shift at the
 center corresponds to **227.73 nm** of optical path relative to vacuum. Mie theory gives **227.11 nm**.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XZ (µm), y = 0 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/sphere-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/sphere-domain.png"
      alt="Dielectric sphere, simulation domain, XZ with PML and response monitor">
 </a>
 </span>
-<small>XZ (µm), y = 0 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Vacuum</span>
+<span style="--swatch: #1c5896">Dielectric n = 2</span>
+<span class="pml">PML</span>
+<span class="point">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Optical path</strong>
@@ -396,14 +543,18 @@ center corresponds to **227.73 nm** of optical path relative to vacuum. Mie theo
 <small>Sphere center</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eₓ) · 1550 nm</strong>
+<small>XZ (µm), y = 0 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/sphere-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/sphere-field.png"
      alt="Dielectric sphere, XZ, linear scale, Re(Eₓ) at 1550 nm">
 </a>
 </span>
-<small>XZ (µm), y = 0 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −0.04<i></i>≥ 0.04</div>
 </div>
 </div>
 
@@ -418,21 +569,30 @@ divide Eₓ at the center by the field in vacuum and convert the phase shift to 
 <p><strong>Field</strong> Linear scale in solver units. Colors saturate at ±0.04.</p>
 </details>
 
-## Rectangular cavity, TM₁₁₀
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-cavity.png" alt=""> Rectangular cavity, TM₁₁₀
 
 The simulated resonance peaks at **1536.4 nm**. The analytical wavelength for a cavity
 with perfectly conducting walls is **1536.443 nm**.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XY (µm), z = 306.25 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/cavity-110-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/cavity-110-domain.png"
      alt="Rectangular cavity · TM₁₁₀, simulation domain, XY with PML and response monitor">
 </a>
 </span>
-<small>XY (µm), z = 306.25 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Vacuum</span>
+<span style="--swatch: #153e71">PEC wall</span>
+<span class="pml">PML</span>
+<span class="probe">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Probe amplitude</strong>
@@ -445,14 +605,18 @@ with perfectly conducting walls is **1536.443 nm**.
 <small>TM₁₁₀</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(E<sub>z</sub>) · 1536.4 nm</strong>
+<small>XY (µm), z = 306.25 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/cavity-110-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/cavity-110-field.png"
      alt="Rectangular cavity · TM₁₁₀, XY, linear scale, Re(Ez) at 1536.4 nm">
 </a>
 </span>
-<small>XY (µm), z = 306.25 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −12<i></i>≥ 12</div>
 </div>
 </div>
 
@@ -469,21 +633,30 @@ Staelin, Eq. 9.4.3</a> with mode indices (1, 1, 0).</p>
 <p><strong>Field</strong> Linear scale in solver units. Colors saturate at ±12.</p>
 </details>
 
-## Rectangular cavity, TM₂₁₀
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-cavity.png" alt=""> Rectangular cavity, TM₂₁₀
 
 Moving the dipole off center excites a mode with two lobes along x.
 The peak is at **1029.1 nm**, compared with **1028.992 nm** from the cavity dimensions.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XY (µm), z = 306.25 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/cavity-210-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/cavity-210-domain.png"
      alt="Rectangular cavity · TM₂₁₀, simulation domain, XY with PML and response monitor">
 </a>
 </span>
-<small>XY (µm), z = 306.25 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Vacuum</span>
+<span style="--swatch: #153e71">PEC wall</span>
+<span class="pml">PML</span>
+<span class="probe">Response monitor</span>
+</div>
 </div>
 <div>
 <strong>Probe amplitude</strong>
@@ -496,14 +669,18 @@ The peak is at **1029.1 nm**, compared with **1028.992 nm** from the cavity dime
 <small>TM₂₁₀</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(E<sub>z</sub>) · 1029.1 nm</strong>
+<small>XY (µm), z = 306.25 nm</small>
+<img src="assets/fdtd-validation/axes-xy.png" alt="x points right, y points up, z points out of the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/cavity-210-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/cavity-210-field.png"
      alt="Rectangular cavity · TM₂₁₀, XY, linear scale, Re(Ez) at 1029.1 nm">
 </a>
 </span>
-<small>XY (µm), z = 306.25 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −12<i></i>≥ 12</div>
 </div>
 </div>
 
@@ -520,21 +697,30 @@ Staelin, Eq. 9.4.3</a> with mode indices (2, 1, 0).</p>
 <p><strong>Field</strong> Linear scale in solver units. Colors saturate at ±12.</p>
 </details>
 
-## Total scattering by a sphere
+## <img class="fdtd-icon" src="assets/fdtd-validation/icon-scattering.png" alt=""> Total scattering by a sphere
 
 The scattered power at 1550 nm is **15.75%** of the power the dipole radiates in vacuum.
 The analytical dipole expansion gives **15.73%**.
 
 <div class="fdtd-views">
 <div>
+<div class="fdtd-spatial">
 <strong>Simulation domain</strong>
+<small>XZ (µm), y = 0 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/scattering-domain.png">
 <img loading="lazy" src="assets/fdtd-validation/scattering-domain.png"
      alt="Total scattering by a sphere, simulation domain, XZ with PML and Flux surface">
 </a>
 </span>
-<small>XZ (µm), y = 0 nm</small>
+<div class="fdtd-key">
+<span style="--swatch: #e9f3ff">Vacuum</span>
+<span style="--swatch: #1c5896">Dielectric n = 2</span>
+<span class="pml">PML</span>
+<span class="flux">Flux surface</span>
+</div>
 </div>
 <div>
 <strong>Scattered power</strong>
@@ -547,14 +733,18 @@ The analytical dipole expansion gives **15.73%**.
 <small>Closed flux surface</small>
 </div>
 <div>
+<div class="fdtd-spatial">
 <strong>Re(Eₓ) · 1550 nm</strong>
+<small>XZ (µm), y = 0 nm</small>
+<img src="assets/fdtd-validation/axes-xz.png" alt="x points right, z points up, y points into the page">
+</div>
 <span>
 <a href="assets/fdtd-validation/scattering-field-full.png">
 <img loading="lazy" src="assets/fdtd-validation/scattering-field.png"
      alt="Total scattering by a sphere, XZ, linear scale, Re(Eₓ) at 1550 nm">
 </a>
 </span>
-<small>XZ (µm), y = 0 nm</small>
+<div class="fdtd-scale" aria-label="Linear field scale">≤ −0.04<i></i>≥ 0.04</div>
 </div>
 </div>
 
